@@ -2,9 +2,17 @@
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter1d, median_filter
+from src.classical.dewarp_classic import text_line_curvature
+from src.classical.filters import gaussian_filter, gaussian_filter1d, median_filter1d
 from src.classical.paper_segmentation import exclude_upper_attachment, segment_central_paper
 from src.classical.form_dewarp import flatten_form, flatten_table, refine_lower_form
+
+# Nhận UVDoc cho trang chữ thuần khi độ cong dòng chữ giảm còn ≤ 80% và giữ ≥ 80% lượng mực.
+CURVATURE_GAIN = .8
+INK_RETENTION = .8
+MIN_TEXT_PAIRS = 20
+# Sàn của nền giấy khi làm trắng, tính theo tỉ lệ màu giấy chung (xem whiten_paper).
+PAPER_FLOOR = .4
 
 
 def _sample_edge_displacement(points, along_axis, length):
@@ -14,7 +22,7 @@ def _sample_edge_displacement(points, along_axis, length):
     occupied = np.unique(bins)
     samples = [np.median(points[bins == index, 1-along_axis]) for index in occupied]
     values = np.interp(np.arange(sample_count), occupied, samples)
-    values = gaussian_filter1d(median_filter(values, size=9), 3.2)
+    values = gaussian_filter1d(median_filter1d(values, size=9), 3.2)
     values -= np.linspace(values[0], values[-1], sample_count)
     return np.interp(np.linspace(0, sample_count-1, length), np.arange(sample_count), values).astype(np.float32)
 
@@ -44,6 +52,25 @@ def _crop_page_for_uvdoc(image, mask):
                                 cv2.BORDER_CONSTANT, value=(30, 30, 30))
     matte = cv2.copyMakeBorder(matte, margin, margin, margin, margin, cv2.BORDER_CONSTANT)
     return region, matte
+
+
+def _predict_uvdoc(image, mask, dewarper):
+    """Chạy UVDoc trên vùng giấy và làm mờ dần phần nằm ngoài mặt nạ thành nền trắng."""
+    region, matte = _crop_page_for_uvdoc(image, mask)
+    predicted, grid = dewarper(region)
+    x_map = (grid[..., 0] + 1) * ((region.shape[1]-1)/2)
+    y_map = (grid[..., 1] + 1) * ((region.shape[0]-1)/2)
+    warped_matte = cv2.remap(matte, x_map, y_map, cv2.INTER_NEAREST)
+    distance = cv2.distanceTransform(warped_matte, cv2.DIST_L2, 5)
+    feather = max(2, round(min(region.shape[:2]) * .007))
+    alpha = np.minimum(distance / feather, 1)[..., None]
+    return np.rint(255 - (255 - predicted)*alpha).astype(np.uint8)
+
+
+def _restore_aspect(page, predicted, out_width, out_height):
+    """Khôi phục tỉ lệ từ bốn mép giấy sau khi UVDoc nắn trong hình chữ nhật bao."""
+    width_ratio = (out_width / out_height) / (predicted.shape[1] / predicted.shape[0])
+    return cv2.resize(page, (round(page.shape[1] * width_ratio), page.shape[0]), interpolation=cv2.INTER_CUBIC)
 
 
 def rectify_paper(image, dewarper=None):
@@ -112,17 +139,10 @@ def rectify_paper(image, dewarper=None):
     geometry = {"method": method, "corners": corners.tolist(),
                 "upper_attachment_removed": upper_attachment}
     page, layout, kind = _straighten_printed_layout(page)
+    predicted = None
     if dewarper is not None and (layout or upper_attachment):
         # Chỉ nhận dự đoán khi còn phát hiện được các đường kẻ của trang.
-        region, matte = _crop_page_for_uvdoc(image, mask)
-        predicted, grid = dewarper(region)
-        x_map = (grid[..., 0] + 1) * ((region.shape[1]-1)/2)
-        y_map = (grid[..., 1] + 1) * ((region.shape[0]-1)/2)
-        warped_matte = cv2.remap(matte, x_map, y_map, cv2.INTER_NEAREST)
-        distance = cv2.distanceTransform(warped_matte, cv2.DIST_L2, 5)
-        feather = max(2, round(min(region.shape[:2]) * .007))
-        alpha = np.minimum(distance / feather, 1)[..., None]
-        predicted = np.rint(255 - (255 - predicted)*alpha).astype(np.uint8)
+        predicted = _predict_uvdoc(image, mask, dewarper)
         refined, refined_layout, refined_kind = _straighten_printed_layout(predicted)
         if refined_layout and (kind != "form" or refined_kind == "form"):
             if refined_kind == "form":
@@ -135,13 +155,23 @@ def rectify_paper(image, dewarper=None):
                         if np.max(np.abs(ratios-1)) < .05:
                             refined, refined_layout = candidate, candidate_layout
                             refined_layout["local_refinement"] = True
-            # Khôi phục tỉ lệ từ bốn mép giấy sau khi UVDoc nắn trong hình chữ nhật bao.
-            model_aspect = predicted.shape[1] / predicted.shape[0]
-            width_ratio = (out_width / out_height) / model_aspect
-            width = round(refined.shape[1] * width_ratio)
-            page = cv2.resize(refined, (width, refined.shape[0]), interpolation=cv2.INTER_CUBIC)
+            page = _restore_aspect(refined, predicted, out_width, out_height)
             layout, kind = refined_layout, refined_kind
             geometry["form_dewarper"] = "uvdoc"
+    if dewarper is not None and not layout:
+        # Trang không có đường kẻ: dùng độ thẳng của dòng chữ làm tiêu chí kiểm tra UVDoc.
+        before = text_line_curvature(page)
+        if before["text_pairs"] >= MIN_TEXT_PAIRS:
+            if predicted is None:
+                predicted = _predict_uvdoc(image, mask, dewarper)
+            candidate = _restore_aspect(predicted, predicted, out_width, out_height)
+            after = text_line_curvature(candidate)
+            accepted = (after["curvature_px"] <= CURVATURE_GAIN * before["curvature_px"] and
+                        after["ink_fraction"] >= INK_RETENTION * before["ink_fraction"])
+            geometry["text_curvature"] = {"before": before, "after": after, "accepted": accepted}
+            if accepted:
+                page = candidate
+                geometry["text_dewarper"] = "uvdoc"
     if layout:
         geometry[f"{kind}_rectification"] = layout
     return page, geometry
@@ -156,16 +186,20 @@ def whiten_paper(image, table_lower_edge=None):
     size = max(5, round(min(small.shape[:2]) * .026) | 1)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
     background = cv2.morphologyEx(small, cv2.MORPH_CLOSE, kernel)
-    background = cv2.GaussianBlur(background, (0, 0), size * .22)
+    background = gaussian_filter(background, size * .22)
     if table_lower_edge is not None:
         # Dùng cửa sổ nhỏ dưới bảng để bám nếp gấp, giữ cửa sổ lớn ở vùng nhiều chữ.
         detail_size = max(5, round(min(small.shape[:2]) * .010) | 1)
         detail_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (detail_size, detail_size))
         detail = cv2.morphologyEx(small, cv2.MORPH_CLOSE, detail_kernel)
-        detail = cv2.GaussianBlur(detail, (0, 0), detail_size * .19)
+        detail = gaussian_filter(detail, detail_size * .19)
         rows = np.linspace(0, 1, small.shape[0], dtype=np.float32)
         blend = np.clip((rows - table_lower_edge - .10) / .05, 0, 1)[:, None, None]
         background = (1-blend)*background + blend*detail
+    # Hình in tối rộng hơn nhân đóng sẽ bị coi là nền và bị tẩy trắng. Không cho nền tối hơn 40 % màu giấy:
+    # bóng thường nhạt hơn mức này còn hình thì tối hơn. Dò trên OSR: giảm 0,24 dB PSNR bù sáng (22,27 → 22,03).
+    paper = np.percentile(background.reshape(-1, 3), 90, axis=0)
+    background = np.maximum(background, PAPER_FLOOR * paper)
     background = cv2.resize(background, (width, height)).astype(np.float32)
     ratio = image.astype(np.float32) / np.maximum(background, 40)
     return np.rint(np.clip(1 - (.963 - ratio) * 1.45, 0, 1) * 255).astype(np.uint8)

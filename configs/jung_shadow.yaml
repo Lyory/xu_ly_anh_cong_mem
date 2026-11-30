@@ -1,0 +1,32 @@
+# Jung et al. (ACCV 2018) shadow benchmark: 87 ảnh đã nắn, GT căn pixel.
+# Tắt mọi bước hình học để giữ tọa độ; chỉ so phần chiếu sáng/màu.
+- name: input
+- name: shadow_divide
+  options:
+    mode: classical
+    modules: {dewarp: false, denoise: false, deblur: false}
+- name: shadow_homomorphic
+  options:
+    mode: classical
+    shadow_method: homomorphic
+    modules: {dewarp: false, denoise: false, deblur: false}
+# Tham số dò trên OSR (scripts/tune_shadow.py), không dò trên Jung.
+- name: shadow_divide_osr_tuned
+  options:
+    mode: classical
+    shadow_params: {kernel_ratio: 0.05, dilate_size: 3}
+    modules: {dewarp: false, denoise: false, deblur: false}
+- name: shadow_homomorphic_osr_tuned
+  options:
+    mode: classical
+    shadow_method: homomorphic
+    shadow_params: {cutoff: 0.005, percentile: 99}
+    modules: {dewarp: false, denoise: false, deblur: false}
+- name: classical_full
+  options:
+    mode: classical
+    modules: {dewarp: false}
+- name: scan_magic_color
+  options:
+    mode: scan
+    scan_style: magic-color

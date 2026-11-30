@@ -2,7 +2,7 @@
 
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter1d, median_filter
+from src.classical.filters import gaussian_filter, gaussian_filter1d, median_filter1d
 
 
 def _fill_central_contour(mask):
@@ -20,7 +20,7 @@ def _fill_central_contour(mask):
 def exclude_upper_attachment(mask):
     """Dựa vào bề rộng từng hàng để tách mảnh giấy dính phía trên trang chính."""
     height = mask.shape[0]
-    widths = median_filter(np.count_nonzero(mask, axis=1), size=7)
+    widths = median_filter1d(np.count_nonzero(mask, axis=1), size=7)
     body_width = np.median(widths[height*2//5:height*7//10])
     wide_threshold = .8 * body_width
     wide_rows = np.flatnonzero(widths[:height//2] > wide_threshold)
@@ -86,7 +86,7 @@ def segment_central_paper(image):
     """Ước lượng vùng giấy sáng ở giữa rồi tinh chỉnh mặt nạ bằng GrabCut."""
     height, width = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
-    blurred = cv2.GaussianBlur(gray, (0, 0), 3)
+    blurred = gaussian_filter(gray, 3)
     middle = blurred[:, width//4:3*width//4]
     baseline = max(45., np.percentile(middle[height//4:3*height//4], 20) * .77)
     row_light = gaussian_filter1d(np.percentile(middle, 25, axis=1), 14)
@@ -109,7 +109,7 @@ def segment_central_paper(image):
     seeds = np.where(initial > 0, cv2.GC_PR_FGD, cv2.GC_PR_BGD).astype(np.uint8)
     seeds[paper] = cv2.GC_FGD
     seeds[background] = cv2.GC_BGD
-    cv2.grabCut(cv2.GaussianBlur(image, (0, 0), 1.8), seeds, None,
+    cv2.grabCut(gaussian_filter(image, 1.8), seeds, None,
                 np.zeros((1, 65)), np.zeros((1, 65)), 3, cv2.GC_INIT_WITH_MASK)
     # Nối khe hẹp do bóng hoặc nếp gấp kéo đến mép giấy.
     creases = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))

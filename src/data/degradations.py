@@ -1,10 +1,13 @@
 """Seedable synthetic degradations. A bmap samples warped INPUT into clean OUTPUT."""
 import cv2
 import numpy as np
+from src.classical.filters import convolve2d, gaussian_filter
+from src.classical.frequency import motion_psf
 from src.utils import identity_grid, sample_grid
 
 
 def add_shadow(img, rng=None):
+    """Nhân ảnh với trường chiếu sáng gồm vài vùng bóng mềm và một dải sáng tối."""
     rng = np.random.default_rng() if rng is None else rng
     h, w = img.shape[:2]
     y, x = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -13,7 +16,7 @@ def add_shadow(img, rng=None):
         mask = np.zeros((h, w), np.float32)
         polygon = (rng.random((5, 2)) * [w, h]).astype(np.int32)
         cv2.fillConvexPoly(mask, cv2.convexHull(polygon), 1)
-        mask = cv2.GaussianBlur(mask, (0, 0), max(2, min(h, w) * rng.uniform(.03, .15)))
+        mask = gaussian_filter(mask, max(2, min(h, w) * rng.uniform(.03, .15)))
         illumination *= 1 - rng.uniform(.2, .65) * mask
     angle = rng.uniform(0, 2 * np.pi)
     gradient = np.cos(angle) * x / w + np.sin(angle) * y / h
@@ -23,24 +26,24 @@ def add_shadow(img, rng=None):
 
 
 def add_blur(img, rng=None, kind=None):
+    """Làm mờ bằng tích chập với PSF Gaussian, chuyển động thẳng hoặc đĩa tròn (mất nét)."""
     rng = np.random.default_rng() if rng is None else rng
     kind = rng.choice(["gaussian", "motion", "defocus"]) if kind is None else kind
     size = int(rng.choice([3, 5, 7, 9]))
     if kind == "gaussian":
-        return cv2.GaussianBlur(img, (size, size), rng.uniform(.6, 2.2))
-    kernel = np.zeros((size, size), np.float32)
+        return gaussian_filter(img, rng.uniform(.6, 2.2), size)
     if kind == "motion":
-        kernel[size // 2, :] = 1
-        matrix = cv2.getRotationMatrix2D((size // 2, size // 2), rng.uniform(0, 180), 1)
-        kernel = cv2.warpAffine(kernel, matrix, (size, size))
+        kernel = motion_psf(size, rng.uniform(0, 180))
     elif kind == "defocus":
-        cv2.circle(kernel, (size // 2, size // 2), max(1, size // 2 - 1), 1, -1)
+        y, x = np.mgrid[:size, :size] - size // 2
+        kernel = (x*x + y*y <= max(1, size // 2 - 1)**2).astype(np.float32)
     else:
         raise ValueError(f"Unknown blur: {kind}")
-    return cv2.filter2D(img, -1, kernel / kernel.sum())
+    return np.clip(np.rint(convolve2d(img, kernel / kernel.sum())), 0, 255).astype(np.uint8)
 
 
 def add_noise_jpeg(img, rng=None, salt_pepper=0.):
+    """Thêm lệch màu, nhiễu Gaussian, muối tiêu tùy chọn rồi nén JPEG."""
     rng = np.random.default_rng() if rng is None else rng
     noisy = img.astype(np.float32) * rng.uniform(.90, 1.08, (1, 1, 3))
     noisy += rng.normal(0, rng.uniform(1, 7), img.shape)
@@ -89,15 +92,3 @@ def add_warp(img, rng=None, strength=.07, perspective=True):
     warped = sample_grid(img, inverse.astype(np.float32))
     return warped, forward.astype(np.float32)
 
-
-def paste_on_background(img, bg, rng=None, return_mask=False):
-    """Place a page in an inset rectangle. Do not use without composing bmaps."""
-    rng = np.random.default_rng() if rng is None else rng
-    h, w = img.shape[:2]
-    canvas = cv2.resize(bg, (w, h)).copy()
-    margin = float(rng.uniform(.04, .12))
-    dx, dy = max(1, int(w * margin)), max(1, int(h * margin))
-    canvas[dy:h-dy, dx:w-dx] = cv2.resize(img, (w-2*dx, h-2*dy))
-    mask = np.zeros((h, w), np.uint8)
-    mask[dy:h-dy, dx:w-dx] = 255
-    return (canvas, mask) if return_mask else canvas

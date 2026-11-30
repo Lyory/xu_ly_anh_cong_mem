@@ -1,0 +1,37 @@
+{
+  "input_dir": "experiments/warp_sweep_demo/data/strength_0.02/test/input",
+  "target_dir": "experiments/warp_sweep_demo/data/strength_0.02/test/target",
+  "bmap_dir": "experiments/warp_sweep_demo/data/strength_0.02/test/bmap",
+  "text_dir": null,
+  "ocr": false,
+  "lang": "vie+eng",
+  "configs": [
+    {
+      "name": "input"
+    },
+    {
+      "name": "classical",
+      "options": {
+        "mode": "classical",
+        "modules": {
+          "shadow": false,
+          "denoise": false,
+          "deblur": false
+        }
+      }
+    },
+    {
+      "name": "uvdoc",
+      "backend_config": "configs/pretrained.example.yaml",
+      "options": {
+        "mode": "hybrid",
+        "modules": {
+          "shadow": false,
+          "denoise": false,
+          "deblur": false
+        }
+      }
+    }
+  ],
+  "ld_definition": "normalized backward-map endpoint error in pixels, not DocUNet LD"
+}

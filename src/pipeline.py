@@ -1,7 +1,5 @@
 from pathlib import Path
 import time
-import cv2
-import numpy as np
 from src.classical.preprocess import preprocess, load_image
 from src.classical.detect_document import detect_document, rectify_document
 from src.classical.dewarp_classic import dewarp_classic
@@ -9,12 +7,16 @@ from src.classical.deskew import deskew
 from src.classical.shadow_removal import remove_shadow
 from src.classical.scan import rectify_paper, whiten_paper
 from src.classical.denoise import denoise
-from src.classical.deblur import deblur, unsharp_mask
-from src.classical.binarize import SCAN_STYLES, binarize, clahe, render_scan_style
-from src.diagnose import diagnose, select_modules
+from src.classical.deblur import deblur, disk_psf, gaussian_psf, unsharp_mask
+from src.classical.frequency import motion_psf
+from src.classical.binarize import SCAN_STYLES, clahe, render_scan_style, sauvola_threshold
+from src.diagnose import auto_plan, diagnose, select_modules
 from src.utils import validate_rgb
 
-DEFAULT_ORDER = ("perspective", "deskew", "dewarp", "shadow", "denoise", "deblur", "restore_dl", "contrast", "binarize")
+DEFAULT_ORDER = ("perspective", "deskew", "dewarp", "shadow", "denoise", "deblur", "contrast", "binarize")
+# Chế độ auto khử nhiễu trước khi làm trắng giấy, vì làm trắng kéo giãn tương phản và khuếch đại nhiễu.
+# Giải chập cũng chạy trước làm trắng giấy, vì mờ xảy ra trên ảnh chụp gốc (tuyến tính) chứ không phải ảnh đã kéo tương phản.
+AUTO_ORDER = ("perspective", "deskew", "dewarp", "denoise", "deblur", "shadow", "contrast", "binarize")
 LOCAL_UVDOC = Path(__file__).resolve().parents[1] / "external" / "UVDoc"
 
 
@@ -37,111 +39,55 @@ def _scan_dewarper(device):
     return dewarp
 
 
+def _apply_sharpen(img, spec):
+    """Làm nét theo kế hoạch của chế độ auto: unsharp, hoặc giải chập Wiener với PSF đĩa / Gaussian."""
+    if spec["method"] == "unsharp":
+        return unsharp_mask(img, spec["amount"], spec["sigma"])
+    if spec["psf"] == "disk":
+        psf = disk_psf(spec["radius"])
+    elif spec["psf"] == "motion":
+        psf = motion_psf(spec["length"], spec["angle"])
+    else:
+        psf = gaussian_psf(int(6 * spec["sigma"]) | 1, spec["sigma"])
+    return deblur(img, "wiener", psf=psf, balance=spec["balance"])
+
+
 class DocRestorer:
-    """Điều phối các bước phục hồi theo chế độ đã chọn."""
-    def __init__(self, mode="classical", shadow_checkpoint=None, dewarp_checkpoint=None,
-                 device="cpu", modules=None, order=None, adaptive=False, max_size=1800,
+    """Điều phối các bước phục hồi theo chế độ: tự động (auto), quét màu (scan) hoặc cổ điển (classical)."""
+    def __init__(self, mode="classical", device="cpu", modules=None, order=None, adaptive=False, max_size=1800,
                  white_balance=False, edge_method="canny", deskew_method="hough",
                  shadow_method="divide", denoise_method="bilateral", deblur_method="unsharp",
-                 estimate_psf=False, dewarp_backend=None, restore_backend=None, neural_size=512,
-                 scan_style=None):
-        """Chọn mô hình, thứ tự xử lý và các bước bật cho chế độ phục hồi."""
-        if mode not in {"classical", "scan", "dl", "hybrid"}:
+                 estimate_psf=False, dewarp_backend=None, scan_style=None, shadow_params=None):
+        """Chọn thứ tự xử lý và các bước bật cho chế độ phục hồi.
+
+        dewarp_backend: hàm nắn pretrained tùy chọn (UVDoc) thay cho dewarp cổ điển, dùng để đối chứng.
+        Chế độ scan và auto tự dùng UVDoc cục bộ trong external/UVDoc nếu có trọng số.
+        Chế độ auto chạy như scan, nhưng tự quyết khử nhiễu, mức làm nét và chỉnh nghiêng theo chẩn đoán ảnh.
+        """
+        if mode not in {"classical", "scan", "auto"}:
             raise ValueError(f"Unknown mode: {mode}")
-        if neural_size < 64:
-            raise ValueError("neural_size must be >=64")
         if scan_style is not None and scan_style not in SCAN_STYLES:
             raise ValueError(f"Unknown scan style: {scan_style}")
         self.scan_style = scan_style
+        self.shadow_params = shadow_params or {}
         self.mode, self.device = mode, device
         self.adaptive, self.max_size, self.white_balance = adaptive, max_size, white_balance
         self.edge_method, self.deskew_method = edge_method, deskew_method
         self.shadow_method, self.denoise_method, self.deblur_method = shadow_method, denoise_method, deblur_method
-        self.estimate_psf, self.neural_size = estimate_psf, neural_size
-        self.dewarp_backend, self.restore_backend = dewarp_backend, restore_backend
-        self.shadow_model = self.dewarp_model = None
-        self.in_ch = 3
-        self.model_metadata = {}
-        if shadow_checkpoint and restore_backend:
-            raise ValueError("Choose one restoration checkpoint or backend")
-        if dewarp_checkpoint and dewarp_backend:
-            raise ValueError("Choose one dewarp checkpoint or backend")
-        if mode in {"classical", "scan"} and any([shadow_checkpoint, dewarp_checkpoint, dewarp_backend, restore_backend]):
-            raise ValueError("Neural checkpoints/backends require dl or hybrid mode")
-        if shadow_checkpoint:
-            self.shadow_model, config = self._load(shadow_checkpoint, "shadow_deblur")
-            self.in_ch = config["model"].get("in_ch", 3)
-        if dewarp_checkpoint:
-            self.dewarp_model, _ = self._load(dewarp_checkpoint, "warp")
-        neural_restore = self.shadow_model is not None or restore_backend is not None
-        neural_dewarp = self.dewarp_model is not None or dewarp_backend is not None
-        restore_tasks = {"shadow", "deblur"} if self.shadow_model is not None else set(getattr(restore_backend, "tasks", ("shadow", "deblur")))
-        if mode == "dl" and not (neural_restore or neural_dewarp):
-            raise ValueError("DL mode requires a trained checkpoint or configured pretrained backend")
+        self.estimate_psf, self.dewarp_backend = estimate_psf, dewarp_backend
         self.modules = dict.fromkeys(DEFAULT_ORDER, True)
-        self.modules.update({"binarize": False, "contrast": False, "restore_dl": neural_restore,
-                             "shadow": not (neural_restore and "shadow" in restore_tasks) and mode != "dl",
-                             "deblur": not (neural_restore and "deblur" in restore_tasks) and mode != "dl",
-                             "dewarp": neural_dewarp or mode != "dl"})
+        self.modules.update({"binarize": False, "contrast": False})
         if mode == "scan":
             self.modules.update({"deskew": False, "dewarp": False, "denoise": False})
+        if mode == "auto":
+            self.modules.update({"dewarp": False})
         if modules:
             if set(modules)-set(DEFAULT_ORDER):
                 raise ValueError(f"Unknown modules: {set(modules)-set(DEFAULT_ORDER)}")
             self.modules.update(modules)
-        if neural_restore and any(self.modules[stage] for stage in restore_tasks):
-            raise ValueError("Joint U-Net/pretrained restoration uses restore_dl; disable classical shadow/deblur")
-        if mode == "dl" and self.modules["dewarp"] and not neural_dewarp:
-            raise ValueError("DL dewarp requires dewarp checkpoint/backend")
-        self.order = tuple(order or DEFAULT_ORDER)
+        self.order = tuple(order or (AUTO_ORDER if mode == "auto" else DEFAULT_ORDER))
         if len(set(self.order)) != len(self.order) or set(self.order) != set(DEFAULT_ORDER):
             raise ValueError("order must be a permutation of all pipeline stages")
-
-    def _load(self, path, task):
-        """Nạp trọng số đúng với tác vụ và chuyển mô hình sang chế độ suy luận."""
-        import torch
-        from src.models.unet_attention import UNetAttention
-        from src.models.dewarp_net import DewarpNet
-        if not Path(path).is_file():
-            raise FileNotFoundError(f"Checkpoint not found: {path}")
-        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
-        if checkpoint["task"] != task:
-            raise ValueError(f"Expected {task} checkpoint")
-        config = checkpoint["config"]
-        model_options = dict(config["model"])
-        if task == "warp":
-            model_options["pretrained_encoder"] = False  # Saved weights already include the encoder.
-        model = (DewarpNet(**model_options) if task == "warp" else UNetAttention(**model_options)).to(self.device)
-        model.load_state_dict(checkpoint["model"], strict=True)
-        self.model_metadata[task] = {"checkpoint": str(path), "epoch": checkpoint["epoch"],
-                                     "smoke_only": checkpoint.get("smoke_only", False)}
-        return model.eval(), config
-
-    def _neural(self, img, task):
-        """Dự đoán lưới nắn hoặc phần hiệu chỉnh màu rồi áp dụng ở độ phân giải ảnh."""
-        import torch
-        from torch.nn import functional as F
-        from src.data.datasets import model_input, to_tensor
-        from src.models.dewarp_net import unwarp, flow_to_grid
-        h, w = img.shape[:2]
-        scale = min(1., self.neural_size/max(h, w))
-        size = (max(64, round(w*scale)), max(64, round(h*scale)))
-        small = cv2.resize(img, size)
-        with torch.inference_mode():
-            if task == "warp":
-                flow = self.dewarp_model(to_tensor(small)[None].to(self.device))
-                flow = F.interpolate(flow, (h, w), mode="bilinear", align_corners=True)
-                output = unwarp(to_tensor(img)[None].to(self.device), flow)
-                grid = flow_to_grid(flow)[0].cpu().numpy()
-            else:
-                tensor = model_input(small, self.in_ch)[None].to(self.device)
-                prediction = self.shadow_model(tensor)
-                # Upsample the residual to retain original-resolution text detail.
-                residual = F.interpolate(prediction-tensor[:, :3], (h, w), mode="bilinear", align_corners=False)
-                output = to_tensor(img)[None].to(self.device)+residual
-                grid = None
-        image = (output[0].clamp(0, 1).cpu().numpy().transpose(1, 2, 0)*255).round().astype(np.uint8)
-        return image, grid
 
     def restore(self, img):
         """Nhận đường dẫn hoặc ảnh RGB, trả ảnh cuối, ảnh trung gian và thông số xử lý."""
@@ -156,24 +102,37 @@ class DocRestorer:
             selected = select_modules(scores)
             for name in ("shadow", "deblur", "dewarp"):
                 enabled[name] = enabled[name] and selected[name]
-            enabled["restore_dl"] = enabled["restore_dl"] and (selected["shadow"] or selected["deblur"])
+        plan = None
+        if self.mode == "auto":
+            plan = auto_plan(current)
+            enabled["denoise"] = enabled["denoise"] and plan["denoise"] is not None
         intermediates = {"input": img.copy(), "preprocess": current.copy()}
-        metadata = {"mode": self.mode, "scores": scores, "enabled": enabled, "models": self.model_metadata,
+        metadata = {"mode": self.mode, "scores": scores, "enabled": enabled,
                     "order": list(self.order), "warnings": [], "timings": {}}
+        if plan is not None:
+            metadata["auto"] = plan
+        scan_like = self.mode in {"scan", "auto"}
         style = self.scan_style
-        if self.mode == "scan" and style is None:
+        if scan_like and style is None:
             style = "sauvola" if enabled["binarize"] else "magic-color"
         bmap = None
         for stage in self.order:
             if not enabled[stage]:
                 continue
+            if self.mode == "auto" and stage == "deskew" and "paper_geometry" in metadata:
+                continue  # Đã nắn theo mép giấy nên không cần chỉnh nghiêng thêm.
             tick = time.perf_counter()
             if stage == "perspective":
-                if self.mode == "scan":
+                if scan_like:
                     page, geometry = rectify_paper(current, _scan_dewarper(self.device))
+                    corners = None if page is not None or self.mode == "scan" else detect_document(current)
                     if page is not None:
                         current = page
                         metadata["paper_geometry"] = geometry
+                    elif corners is not None:
+                        # Auto: không tách được tờ giấy (ảnh đã cắt sát, nền sáng) thì thử tứ giác Canny.
+                        current, matrix = rectify_document(current, corners)
+                        metadata["perspective_matrix"] = matrix.tolist()
                     else:
                         metadata["warnings"].append("No confident paper outline; crop skipped")
                 else:
@@ -182,54 +141,57 @@ class DocRestorer:
                         current, matrix = rectify_document(current, corners)
                         metadata["perspective_matrix"] = matrix.tolist()
                     else:
-                        metadata["warnings"].append("No confident document quadrilateral; perspective skipped")
+                        # Ảnh chụp thật có nền rối, trang cong: tách vùng giấy (ngưỡng sáng + GrabCut)
+                        # rồi nắn theo đường bao. Không truyền UVDoc để bước này vẫn thuần cổ điển.
+                        page, geometry = rectify_paper(current, None)
+                        if page is not None:
+                            current = page
+                            metadata["paper_geometry"] = geometry
+                        else:
+                            metadata["warnings"].append("No confident document quadrilateral; perspective skipped")
             elif stage == "deskew":
                 current, metadata["deskew_angle"] = deskew(current, self.deskew_method)
             elif stage == "dewarp":
                 if self.dewarp_backend:
                     current = self.dewarp_backend(current)
                     bmap = getattr(self.dewarp_backend, "last_bmap", None)
-                elif self.dewarp_model is not None:
-                    current, bmap = self._neural(current, "warp")
                 else:
                     current, bmap = dewarp_classic(current, return_map=True)
             elif stage == "shadow":
-                if self.mode == "scan":
+                if scan_like:
                     table = metadata.get("paper_geometry", {}).get("table_rectification", {})
                     current = whiten_paper(current, table.get("table_lower_edge"))
                 else:
-                    current = remove_shadow(current, self.shadow_method)
+                    current = remove_shadow(current, self.shadow_method, **self.shadow_params)
             elif stage == "denoise":
-                current = denoise(current, self.denoise_method)
+                current = denoise(current, plan["denoise"] if plan else self.denoise_method)
             elif stage == "deblur":
                 psf = None
                 if self.estimate_psf and self.deblur_method != "unsharp":
                     from src.classical.frequency import estimate_motion_psf
                     psf, metadata["psf"] = estimate_motion_psf(current)
-                if self.mode == "scan" and self.deblur_method == "unsharp":
+                if plan is not None:
+                    current = _apply_sharpen(current, plan["sharpen"])
+                elif self.mode == "scan" and self.deblur_method == "unsharp":
                     current = unsharp_mask(current, amount=.28)
                 else:
                     current = deblur(current, self.deblur_method, psf=psf)
-            elif stage == "restore_dl":
-                if self.restore_backend:
-                    current = self.restore_backend(current)
-                elif self.shadow_model is not None:
-                    current, _ = self._neural(current, "shadow_deblur")
-                else:
-                    raise ValueError("restore_dl requires a checkpoint/backend")
             elif stage == "contrast":
                 current = clahe(current)
             elif stage == "binarize":
                 if style is not None:
                     continue
                 # Light median filtering suppresses isolated threshold artifacts.
-                current = binarize(denoise(current, "median"))
+                current = sauvola_threshold(denoise(current, "median"))
             validate_rgb(current)
             intermediates[stage] = current.copy()
             metadata["timings"][stage] = time.perf_counter()-tick
         if style is not None:
             tick = time.perf_counter()
-            current = render_scan_style(current, style, clean_edges=bool(metadata.get("paper_geometry")))
+            geometry = metadata.get("paper_geometry")
+            # Ảnh UVDoc đã làm trắng phần ngoài mặt nạ giấy; dọn mép thêm sẽ xóa nhầm chữ sát lề.
+            clean_edges = bool(geometry) and "text_dewarper" not in geometry
+            current = render_scan_style(current, style, clean_edges=clean_edges)
             intermediates["scan_style"] = current.copy()
             metadata["scan_style"] = style
             metadata["timings"]["scan_style"] = time.perf_counter()-tick

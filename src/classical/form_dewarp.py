@@ -3,7 +3,8 @@
 from collections import Counter
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter1d, median_filter
+from src.classical.binarize import gaussian_adaptive_threshold
+from src.classical.filters import gaussian_filter1d, median_filter1d
 
 
 def _trace_frame_edges(frame, across_columns):
@@ -34,7 +35,7 @@ def _trace_frame_edges(frame, across_columns):
 def _smooth_guide(edge, supported):
     """Nội suy các điểm thiếu rồi lọc trung vị và Gaussian để làm trơn đường dẫn."""
     curve = np.interp(np.arange(len(edge)), supported, edge[supported])
-    return gaussian_filter1d(median_filter(curve, size=9), max(2, len(edge) * .012))
+    return gaussian_filter1d(median_filter1d(curve, size=9), max(2, len(edge) * .012))
 
 
 def _trace_rule_center(component):
@@ -60,8 +61,7 @@ def _interpolate_sampling_axis(guides, length, min_spacing=.015):
 def _ink_components(gray):
     """Gán nhãn các vùng mực liên thông sau khi loại dải nhiễu sát mép."""
     height, width = gray.shape
-    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                cv2.THRESH_BINARY_INV, 31, 8)
+    ink = gaussian_adaptive_threshold(gray, 31, 8)
     mx, my = max(1, round(width * .035)), max(1, round(height * .022))
     ink[:, :mx] = ink[:, -mx:] = ink[:my] = ink[-my:] = 0
     _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
@@ -205,7 +205,7 @@ def _trace_table_rows(frame, x, width, height):
     samples = np.array([columns[col] for col in span]).T
     interpolated = [np.interp(np.arange(frame.shape[1]), span, row) for row in samples]
     # Dùng cùng độ rộng lọc để giữ thứ tự các đường dẫn song song.
-    return [gaussian_filter1d(median_filter(row, size=9), max(2, width*.009))
+    return [gaussian_filter1d(median_filter1d(row, size=9), max(2, width*.009))
             for row in interpolated]
 
 

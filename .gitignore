@@ -6,11 +6,16 @@ data/raw_clean/*
 data/backgrounds/*
 data/real_test/*
 data/synthetic/*
+data/public/*
+data/test/*
+data/tune/*
+!data/test/README.md
 !**/.gitkeep
 experiments/checkpoints/*
 experiments/runs/
 experiments/smoke/
 experiments/notebook_smoke/
+experiments/warp_sweep_demo/
 outputs/
 *.pt
 *.pth

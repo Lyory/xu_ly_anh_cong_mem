@@ -10,9 +10,16 @@ def _pair(prediction, target):
 
 
 def psnr(prediction, target):
+    """PSNR = 10 · log10(MAX² / MSE) dB, ảnh chuẩn hóa về [0, 1] nên MAX = 1."""
     x, y = _pair(prediction, target)
     mse = np.mean((x-y)**2)
     return float('inf') if mse == 0 else float(-10 * np.log10(mse))
+
+
+def rmse(prediction, target):
+    """RMSE trên thang 0–255, RGB, cả ảnh (như infer.py của FSENet/SD7K)."""
+    x, y = _pair(prediction, target)
+    return float(np.sqrt(np.mean((x-y)**2)) * 255)
 
 
 def _ssim_components(x, y):
@@ -27,6 +34,7 @@ def _ssim_components(x, y):
 
 
 def ssim(prediction, target):
+    """SSIM trung bình trên từng kênh màu, cửa sổ Gaussian σ = 1,5."""
     return _ssim_components(*_pair(prediction, target))[0]
 
 
@@ -66,6 +74,7 @@ def local_distortion(predicted_bmap, target_bmap, image_shape=None):
 
 
 def text_metrics(prediction, reference):
+    """Tính CER và WER giữa văn bản OCR và văn bản chuẩn."""
     from jiwer import cer, wer
     # Empty-reference behavior is explicit and stable across jiwer versions.
     if not reference.strip():
@@ -75,5 +84,6 @@ def text_metrics(prediction, reference):
 
 
 def image_metrics(prediction, target):
-    return {"psnr": psnr(prediction, target), "ssim": ssim(prediction, target),
+    """Tính RMSE, PSNR, SSIM và MS-SSIM cho cặp ảnh cùng kích thước."""
+    return {"rmse": rmse(prediction, target), "psnr": psnr(prediction, target), "ssim": ssim(prediction, target),
             "ms_ssim": ms_ssim(prediction, target)}

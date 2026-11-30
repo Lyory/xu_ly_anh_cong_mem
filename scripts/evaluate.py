@@ -14,6 +14,7 @@ from src.classical.edge_detection import sharpness
 
 def evaluate(input_dir, output, configurations, target_dir=None, bmap_dir=None,
              text_dir=None, ocr=False, lang="vie+eng", save_images=False):
+    """Chạy từng cấu hình trên tập ảnh, tính chỉ số và ghi CSV chi tiết, CSV trung bình, JSON cấu hình."""
     files = image_files(input_dir)
     if not files:
         raise ValueError(f"No images in {input_dir}")
@@ -39,13 +40,12 @@ def evaluate(input_dir, output, configurations, target_dir=None, bmap_dir=None,
             image = read_rgb(path)
             started = time.perf_counter()
             result = restorer.restore(image) if restorer else {
-                "image": image, "bmap": identity_grid(*image.shape[:2]), "metadata": {"models": {}}}
+                "image": image, "bmap": identity_grid(*image.shape[:2]), "metadata": {}}
             restored = result["image"]
             row = {"image": str(relative), "configuration": item["name"],
                    "elapsed_seconds": time.perf_counter()-started,
-                   "sharpness_sobel": sharpness(restored), "psnr": "", "ssim": "", "ms_ssim": "",
-                   "ld_map_epe_px": "", "cer": "", "wer": "",
-                   "smoke_checkpoint": any(x.get("smoke_only", False) for x in result["metadata"]["models"].values())}
+                   "sharpness_sobel": sharpness(restored), "rmse": "", "psnr": "", "ssim": "", "ms_ssim": "",
+                   "ld_map_epe_px": "", "cer": "", "wer": ""}
             if target_dir:
                 row.update(image_metrics(restored, read_rgb(Path(target_dir)/relative)))
             if bmap_dir:
@@ -69,7 +69,7 @@ def evaluate(input_dir, output, configurations, target_dir=None, bmap_dir=None,
         writer.writeheader()
         writer.writerows(rows)
     summary = []
-    numeric = ["elapsed_seconds", "sharpness_sobel", "psnr", "ssim", "ms_ssim", "ld_map_epe_px", "cer", "wer"]
+    numeric = ["elapsed_seconds", "sharpness_sobel", "rmse", "psnr", "ssim", "ms_ssim", "ld_map_epe_px", "cer", "wer"]
     for name in names:
         selected = [row for row in rows if row["configuration"] == name]
         group = {"configuration": name, "count": len(selected)}
@@ -100,9 +100,6 @@ def main():
     parser.add_argument("--text", type=Path)
     parser.add_argument("--output", type=Path, default=Path("report/tables/evaluation.csv"))
     parser.add_argument("--configs", type=Path)
-    parser.add_argument("--shadow-checkpoint")
-    parser.add_argument("--dewarp-checkpoint")
-    parser.add_argument("--device", default="cpu")
     parser.add_argument("--ocr", action="store_true")
     parser.add_argument("--lang", default="vie+eng")
     parser.add_argument("--save-images", action="store_true")
@@ -111,10 +108,6 @@ def main():
         parser.error("--text requires --ocr")
     configs = yaml.safe_load(args.configs.read_text()) if args.configs else [
         {"name": "input"}, {"name": "classical", "options": {"mode": "classical"}}]
-    if not args.configs and (args.shadow_checkpoint or args.dewarp_checkpoint):
-        for mode in ("dl", "hybrid"):
-            configs.append({"name": mode, "options": {"mode": mode, "device": args.device,
-                            "shadow_checkpoint": args.shadow_checkpoint, "dewarp_checkpoint": args.dewarp_checkpoint}})
     rows = evaluate(args.input, args.output, configs, args.target, args.bmap, args.text,
                     args.ocr, args.lang, args.save_images)
     print(f"Saved {len(rows)} rows to {args.output}")

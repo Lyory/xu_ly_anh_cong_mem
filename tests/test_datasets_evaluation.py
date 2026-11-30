@@ -30,15 +30,3 @@ def test_split_groups_and_paired_evaluation(tmp_path):
     with pytest.raises(ValueError, match='fixed coordinates'):
         evaluate(test/'input', tmp_path/'bad.csv', [{'name': 'bad', 'options': {'modules': {'deskew': True}}}], test/'target')
 
-
-def test_torch_dataset_maps(tmp_path):
-    pytest.importorskip('torch')
-    from src.data.datasets import PairedDataset
-    from src.utils import identity_grid
-    for directory in ['input', 'target']:
-        write_rgb(tmp_path/'train'/directory/'sample.png', np.full((64, 80, 3), 255, np.uint8))
-    (tmp_path/'train'/'bmap').mkdir()
-    np.save(tmp_path/'train'/'bmap'/'sample.npy', identity_grid(64, 80))
-    sample = PairedDataset(tmp_path, task='warp', size=64)[0]
-    assert sample['input'].shape == (3, 64, 64)
-    assert sample['bmap'].shape == (64, 64, 2)

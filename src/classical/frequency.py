@@ -4,12 +4,14 @@ import numpy as np
 
 
 def fft_spectrum(img):
+    """Phổ biên độ log(1 + |F|) sau khi nhân cửa sổ Hann để giảm rò phổ."""
     gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY).astype(np.float32)
     window = np.outer(np.hanning(gray.shape[0]), np.hanning(gray.shape[1]))
     return np.log1p(np.abs(np.fft.fftshift(np.fft.fft2((gray-gray.mean())*window))))
 
 
 def motion_psf(length=7, angle=0):
+    """PSF chuyển động thẳng: đoạn thẳng dài length, xoay theo góc angle."""
     size = max(3, int(length) | 1)
     kernel = np.zeros((size, size), np.float32)
     kernel[size//2, :] = 1
@@ -37,10 +39,11 @@ def estimate_motion_psf(img, length=7):
     return motion_psf(length, angle), {"angle": angle, "length": length, "heuristic": True}
 
 
-def homomorphic_luminance(luminance, cutoff=.025):
+def homomorphic_filter(luminance, cutoff=.025, percentile=90):
+    """Lọc đồng hình: log ảnh, bỏ tần số thấp (chiếu sáng) bằng thông cao Gaussian, rồi exp."""
     values = np.log1p(luminance.astype(np.float32))
     h, w = values.shape
     fy, fx = np.meshgrid(np.fft.fftfreq(h), np.fft.fftfreq(w), indexing="ij")
     highpass = 1-np.exp(-(fx*fx+fy*fy)/(2*cutoff**2))
     result = np.fft.ifft2(np.fft.fft2(values)*highpass).real
-    return np.clip(np.expm1(result+np.percentile(values, 90)), 0, 255).astype(np.uint8)
+    return np.clip(np.expm1(result+np.percentile(values, percentile)), 0, 255).astype(np.uint8)

@@ -2,16 +2,55 @@
 import cv2
 import numpy as np
 from scipy.interpolate import interp1d
+from src.classical.binarize import gaussian_adaptive_threshold
+from src.classical.filters import gaussian_filter1d, morphological_close
+
+
+def text_line_curvature(img, width=1000, strips=20, bands=6, max_shift=10):
+    """Đo độ cong dòng chữ (px ở chiều rộng 1000) bằng projection profile và tương quan chéo giữa các dải dọc."""
+    scale = width / img.shape[1]
+    small = cv2.resize(img, (width, max(bands*16, round(img.shape[0]*scale))), interpolation=cv2.INTER_AREA)
+    ink = gaussian_adaptive_threshold(cv2.cvtColor(small, cv2.COLOR_RGB2GRAY), 31, 12) > 0
+    strip_width, band_height = width // strips, ink.shape[0] // bands
+    deviations, pairs = [], 0
+    for band in range(bands):
+        rows = ink[band*band_height:(band+1)*band_height]
+        profiles = [gaussian_filter1d(rows[:, s*strip_width:(s+1)*strip_width].mean(axis=1), 2.)
+                    for s in range(strips)]
+        chain = [0.]
+        for left, right in zip(profiles, profiles[1:]):
+            if min(left.mean(), right.mean()) < .01:
+                # Dải trống (lề, khoảng giữa hai cột) cắt chuỗi; đo riêng từng đoạn có chữ.
+                deviations += _chain_deviation(chain)
+                chain = [0.]
+                continue
+            a, b = left - left.mean(), right - right.mean()
+            scores = [np.dot(a[max(0, -d):len(a)-max(0, d)], b[max(0, d):len(b)-max(0, -d)])
+                      for d in range(-max_shift, max_shift+1)]
+            # Độ dịch d có tương quan lớn nhất là độ lệch của dòng chữ giữa hai dải kề nhau.
+            chain.append(chain[-1] + int(np.argmax(scores)) - max_shift)
+            pairs += 1
+        deviations += _chain_deviation(chain)
+    return {"curvature_px": float(np.median(deviations)) if deviations else 0., "text_pairs": pairs,
+            "ink_fraction": float(ink.mean())}
+
+
+def _chain_deviation(chain, min_length=5):
+    """Khớp đường thẳng cho vị trí dòng theo các dải, trả độ lệch trung vị nếu chuỗi đủ dài."""
+    if len(chain) < min_length:
+        return []
+    x = np.arange(len(chain))
+    slope, intercept = np.polyfit(x, chain, 1)
+    return [float(np.median(np.abs(np.asarray(chain) - (slope*x + intercept))))]
 
 
 def textline_curves(img, degree=2):
+    """Tìm các dòng chữ dài và khớp đa thức để đo độ cong của từng dòng."""
     gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-    binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                   cv2.THRESH_BINARY_INV, 31, 12)
+    binary = gaussian_adaptive_threshold(gray, 31, 12)
     h, w = gray.shape
     # Horizontal closing joins characters while preserving separated text lines.
-    joined = cv2.morphologyEx(binary, cv2.MORPH_CLOSE,
-                             np.ones((3, max(9, w // 35)), np.uint8))
+    joined = morphological_close(binary, (3, max(9, w // 35)))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(joined)
     curves = []
     for label in range(1, n):
@@ -40,6 +79,7 @@ def textline_curves(img, degree=2):
 
 
 def dewarp_classic(img, degree=2, return_map=False):
+    """Nắn cong theo chiều dọc bằng cách nội suy độ lệch giữa các dòng chữ."""
     h, w = img.shape[:2]
     x, y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
     curves = textline_curves(img, degree)

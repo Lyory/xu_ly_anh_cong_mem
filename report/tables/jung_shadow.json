@@ -1,0 +1,84 @@
+{
+  "input_dir": "data/test/shadow_jung/input",
+  "target_dir": "data/test/shadow_jung/target",
+  "bmap_dir": null,
+  "text_dir": null,
+  "ocr": false,
+  "lang": "vie+eng",
+  "configs": [
+    {
+      "name": "input"
+    },
+    {
+      "name": "shadow_divide",
+      "options": {
+        "mode": "classical",
+        "modules": {
+          "dewarp": false,
+          "denoise": false,
+          "deblur": false
+        }
+      }
+    },
+    {
+      "name": "shadow_homomorphic",
+      "options": {
+        "mode": "classical",
+        "shadow_method": "homomorphic",
+        "modules": {
+          "dewarp": false,
+          "denoise": false,
+          "deblur": false
+        }
+      }
+    },
+    {
+      "name": "shadow_divide_osr_tuned",
+      "options": {
+        "mode": "classical",
+        "shadow_params": {
+          "kernel_ratio": 0.05,
+          "dilate_size": 3
+        },
+        "modules": {
+          "dewarp": false,
+          "denoise": false,
+          "deblur": false
+        }
+      }
+    },
+    {
+      "name": "shadow_homomorphic_osr_tuned",
+      "options": {
+        "mode": "classical",
+        "shadow_method": "homomorphic",
+        "shadow_params": {
+          "cutoff": 0.005,
+          "percentile": 99
+        },
+        "modules": {
+          "dewarp": false,
+          "denoise": false,
+          "deblur": false
+        }
+      }
+    },
+    {
+      "name": "classical_full",
+      "options": {
+        "mode": "classical",
+        "modules": {
+          "dewarp": false
+        }
+      }
+    },
+    {
+      "name": "scan_magic_color",
+      "options": {
+        "mode": "scan",
+        "scan_style": "magic-color"
+      }
+    }
+  ],
+  "ld_definition": "normalized backward-map endpoint error in pixels, not DocUNet LD"
+}

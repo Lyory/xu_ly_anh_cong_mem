@@ -1,0 +1,563 @@
+GIẢI THÍCH PROJECT: KHÔI PHỤC ẢNH TÀI LIỆU BỊ CONG, BÓNG ĐỔ VÀ MỜ
+==================================================================
+
+Tài liệu này giải thích từng bước trong project, lý do chọn mỗi cách làm, kết
+quả dự kiến nếu chọn cách khác, cách nhận biết kết quả tốt, và cách thiết kế
+thí nghiệm "ảnh cong so với ảnh chụp phẳng".
+
+Quy ước nhãn trong tài liệu:
+  [ĐÃ ĐO]    kết quả đã chạy và kiểm tra trên máy của project.
+  [DỰ KIẾN]  kỳ vọng theo lý thuyết, cần chạy thí nghiệm để xác nhận.
+
+
+------------------------------------------------------------------
+PHẦN 0. BÀI TOÁN VÀ Ý TƯỞNG CHUNG
+------------------------------------------------------------------
+
+Ảnh chụp tài liệu được mô hình hóa gần đúng như sau:
+
+    I = JPEG( Blur( Warp(R × L) ) + n )
+
+    R      : tài liệu sạch (mực trên giấy trắng), là thứ cần khôi phục.
+    L      : trường chiếu sáng, tạo ra bóng đổ và vùng sáng tối không đều.
+    Warp   : biến dạng hình học (phối cảnh, giấy cong, nếp gấp).
+    Blur   : mờ do rung tay hoặc lệch tiêu cự.
+    n      : nhiễu cảm biến; JPEG gây thêm nhiễu khối khi nén.
+
+Pipeline đi ngược công thức này: nắn hình học trước, rồi bỏ L (khử bóng), bỏ n
+(khử nhiễu), bỏ Blur (khử mờ), cuối cùng xuất ảnh dễ đọc và chạy OCR.
+
+Tại sao làm theo thứ tự đó?
+  - Nắn hình học trước, vì khử bóng và khử nhiễu dùng cửa sổ cục bộ. Các cửa sổ
+    này hoạt động đúng hơn khi dòng chữ đã thẳng.
+  - Khử nhiễu trước khử mờ, vì khử mờ (Wiener, Richardson–Lucy) khuếch đại tần
+    số cao. Nếu còn nhiễu, nhiễu sẽ bị khuếch đại theo.
+  - Nếu đổi thứ tự thì sao? Đã có sẵn thí nghiệm kiểm tra:
+    scripts/run_ablation.py thử "deblur_before_denoise" và "shadow_before_dewarp".
+    [DỰ KIẾN] Khử mờ trước khử nhiễu cho PSNR thấp hơn và ảnh lấm tấm hạt.
+
+Project có hai luồng xử lý (cộng chế độ "auto" dựa trên luồng 1):
+  0. Chế độ "auto" (mặc định của scan.py và demo): chạy như "scan" nhưng tự chẩn đoán
+     nhiễu hạt, nhiễu muối tiêu, độ mờ và việc có tìm thấy tờ giấy hay không, rồi tự
+     chọn khử nhiễu, mức làm nét, chỉnh nghiêng. Ngưỡng dò bằng scripts/tune_auto.py.
+  1. Chế độ "scan": dành cho ảnh chụp thật một tờ giấy.
+     Tách tờ giấy, nắn theo đường bao, nắn theo đường kẻ, làm trắng nền.
+  2. Chế độ "classical": dành cho thí nghiệm có đáp án chuẩn (ảnh
+     tổng hợp). Từng khối bật/tắt riêng được, nên làm được ablation.
+
+Lý do tách hai luồng: ảnh thật cần độ bền (tờ giấy nằm trên bàn, có vật thể
+khác, có nếp gấp), còn thí nghiệm cần hệ tọa độ cố định để so pixel với ảnh
+sạch. Không thể tối ưu đồng thời cả hai mục tiêu trong cùng một luồng.
+
+
+------------------------------------------------------------------
+PHẦN 1. CÁC BƯỚC CỦA PIPELINE
+------------------------------------------------------------------
+
+Mỗi bước gồm bốn mục: Làm gì / Tại sao chọn / Nếu chọn khác / Thế nào là tốt.
+
+1.1 Đọc ảnh và tiền xử lý  (src/classical/preprocess.py)
+---------------------------------------------------------
+Làm gì:
+  - Đọc ảnh, xoay theo thông tin EXIF của điện thoại.
+  - Giới hạn cạnh dài 1800 px, giữ nguyên tỉ lệ.
+  - Tùy chọn cân bằng trắng gray-world.
+Tại sao:
+  - Không xử lý EXIF thì ảnh chụp dọc có thể bị xoay 90°, và mọi bước sau đều
+    sai.
+  - 1800 px đủ cho chữ in cỡ nhỏ mà thời gian chạy vẫn vài giây trên CPU.
+Nếu chọn khác:
+  - Giảm còn khoảng 800 px: chạy nhanh hơn, nhưng nét chữ mảnh bị gộp lại và
+    CER tăng. [DỰ KIẾN] Tham số này có thể quét trong kịch bản 3.
+  - Giữ ảnh gốc 4000 px: chậm gấp khoảng 5 lần, các ngưỡng tính theo pixel
+    (kích thước cửa sổ) phải đổi theo.
+  - Gray-world sai khi trang có nhiều màu (ví dụ bìa đỏ), nên mặc định tắt.
+Thế nào là tốt: ảnh đúng chiều, chữ nhỏ nhất vẫn đọc được bằng mắt.
+
+1.2 Tách tờ giấy khỏi nền  (paper_segmentation.py, detect_document.py)
+-----------------------------------------------------------------------
+Làm gì (chế độ scan):
+  - Phân tích trên ảnh thu nhỏ 640 px.
+  - Ngưỡng độ sáng thích nghi theo từng hàng, rồi phép đóng (closing) để lấp
+    khe.
+  - Dùng GrabCut (mô hình màu GMM của tiền cảnh và nền) để tinh chỉnh mặt nạ.
+  - Loại mảnh giấy khác dính ở mép trên hoặc hai bên.
+Làm gì (chế độ classical):
+  - Tìm biên bằng Canny, nối biên bằng phép đóng, tìm contour lớn nhất, xấp xỉ
+    thành tứ giác 4 góc.
+Tại sao scan dùng GrabCut mà không dùng Canny?
+  - Canny chỉ thấy cạnh. Khi có bóng đổ hoặc nền bàn gần màu giấy, cạnh bị đứt
+    và không còn tứ giác khép kín. Khi đó pipeline bỏ qua bước nắn.
+  - GrabCut dùng thống kê màu của cả vùng, nên bền hơn với cạnh đứt.
+Nếu chọn khác:
+  - Chỉ dùng Canny + contour: chạy nhanh và tất định, nhưng thất bại khi có
+    bóng. Thí nghiệm compare_filters đo tỉ lệ tìm được trang và sai số góc
+    (corner_error_px) của 6 toán tử biên khi có và không có bóng.
+  - Dùng mạng phân đoạn (ví dụ RemBG): bền nhất, nhưng phải tải thêm mô hình và
+    khó giải thích trong khuôn khổ môn xử lý ảnh.
+Lưu ý [ĐÃ ĐO]:
+  - GrabCut khởi tạo GMM ngẫu nhiên. Cùng một ảnh, chạy 3 lần cho 3 kích thước
+    đầu ra khác nhau (anh3: rộng 1191, 1195, 1180 px). Vì vậy CER cũng dao động
+    giữa các lần chạy.
+  - Khi báo cáo: chạy 3–5 lần rồi báo trung bình ± độ lệch chuẩn, hoặc cố định
+    seed bằng cv2.setRNGSeed trước GrabCut.
+Thế nào là tốt:
+  - Mặt nạ phủ đúng tờ giấy, không ăn vào bàn.
+  - Với ảnh tổng hợp có góc chuẩn: corner_error_px nhỏ (vài pixel), tỉ lệ tìm
+    được trang gần 100%.
+  - Các lần thất bại phải được đếm vào kết quả, không được bỏ đi.
+
+1.3 Nắn theo đường bao tờ giấy  (src/classical/scan.py: rectify_paper)
+-----------------------------------------------------------------------
+Làm gì:
+  - Lấy 4 góc từ đường bao.
+  - Đo độ cong của từng mép (trên, dưới, trái, phải) so với đường thẳng nối hai
+    góc.
+  - Nội suy một lưới lấy mẫu từ 4 mép cong (pha trộn tuyến tính theo u, v), rồi
+    remap ảnh.
+  - Nếu định thức Jacobi của lưới ≤ 0 (lưới bị gập), lùi về nắn phối cảnh 4
+    góc.
+Tại sao:
+  - Nắn phối cảnh 4 góc (homography) chỉ đúng khi tờ giấy phẳng. Giấy cong thì
+    mép giấy cong, sau homography mép và dòng chữ vẫn còn cong.
+  - Nội suy theo 4 mép xử lý được độ cong "trơn" mà không cần học sâu.
+  - Kiểm tra Jacobi chặn trường hợp lưới tự cắt nhau, vốn tạo ra ảnh lộn ngược
+    hoặc rách.
+Nếu chọn khác:
+  - Chỉ dùng homography: tốt với giấy phẳng chụp nghiêng, kém với giấy cong.
+    Dòng chữ giữa trang võng xuống.
+  - Bỏ kiểm tra Jacobi: thỉnh thoảng có ảnh bị gập méo nặng.
+Hạn chế: chỉ dựa vào mép giấy, nên không thấy độ cong ở giữa trang (ví dụ gáy
+sách) nếu mép giấy vẫn thẳng. Trang chữ thuần được bổ sung bằng bước 1.4b.
+
+1.4 Nắn theo đường kẻ biểu mẫu / bảng, kết hợp UVDoc  (form_dewarp.py)
+-----------------------------------------------------------------------
+Làm gì:
+  - Tìm khung biểu mẫu (vùng mực lớn bao quanh) hoặc các hàng bảng.
+  - Dò hai cạnh bên và các đường ngang, làm trơn bằng lọc trung vị và Gaussian
+    1D.
+  - Nội suy lưới lấy mẫu để các đường kẻ thành thẳng.
+  - Nếu có trọng số UVDoc: chạy UVDoc, nhưng CHỈ nhận kết quả khi sau khi nắn
+    vẫn tìm lại được đường kẻ.
+Tại sao:
+  - Đường kẻ in sẵn là "thước thẳng" có sẵn trên giấy: nếu nắn đúng, chúng phải
+    thẳng. Đây là tín hiệu kiểm tra mà không cần ảnh chuẩn.
+  - UVDoc (mạng pretrained) mạnh với trang cong 3D nhưng có thể cắt mất lề hoặc
+    tạo biến dạng lạ. Kiểm tra bằng đường kẻ giúp loại kết quả hỏng.
+Nếu chọn khác:
+  - Luôn tin UVDoc: [DỰ KIẾN] tốt hơn ở trang cong nặng, nhưng có ca hỏng không
+    phát hiện được.
+  - Không dùng UVDoc: [DỰ KIẾN] kém ở trang cuộn mạnh, nhưng hành vi dễ đoán
+    hơn.
+  - Ảnh không có đường kẻ (thư, trang sách chữ thuần): bước này không kích hoạt,
+    chỉ còn nắn theo đường bao.
+Thế nào là tốt: các đường kẻ ngang song song và thẳng, khoảng cách giữa các hàng
+đều nhau, không mất tiêu đề hay con dấu ngoài bảng.
+
+1.4b Trang chữ thuần: UVDoc + tiêu chí độ thẳng dòng chữ  (scan.py, dewarp_classic.py)
+--------------------------------------------------------------------------------------
+Làm gì:
+  - Trang không có đường kẻ thì không có "thước thẳng" để kiểm tra UVDoc. Thay
+    vào đó, đo độ cong của dòng chữ trước và sau khi chạy UVDoc
+    (hàm text_line_curvature).
+  - Cách đo, toàn bộ bằng kỹ thuật cơ bản:
+      1. Đưa ảnh về chiều rộng 1000 px, nhị phân hóa bằng ngưỡng thích nghi
+         Gaussian.
+      2. Chia trang thành lưới 20 dải dọc × 6 băng ngang.
+      3. Trong mỗi ô, tính projection profile (tổng mực theo hàng), làm mượt
+         Gaussian 1D.
+      4. Tương quan chéo profile của hai dải kề nhau. Độ dịch có tương quan lớn
+         nhất là độ lệch của dòng chữ giữa hai dải.
+      5. Cộng dồn các độ dịch thành hình dạng dòng chữ chạy ngang trang. Khớp
+         đường thẳng để bỏ phần nghiêng toàn cục; độ lệch trung vị còn lại là
+         độ cong (px).
+      6. Dải trống (lề, khoảng giữa hai cột) cắt chuỗi, mỗi đoạn có chữ được đo
+         riêng.
+  - Chỉ nhận kết quả UVDoc khi:
+      * độ cong sau ≤ 80% độ cong trước, VÀ
+      * tỉ lệ điểm mực sau ≥ 80% trước (để không nhận kết quả bị mất chữ).
+  - Kết quả UVDoc đã được làm trắng phần ngoài mặt nạ giấy, nên bỏ bước "dọn
+    vết sát mép" (remove_edge_marks). Bước này từng xóa nhầm ký tự đầu dòng.
+Tại sao dùng projection profile + tương quan chéo mà không tách từng dòng?
+  - Thử tách từng dòng bằng vùng liên thông [ĐÃ ĐO]: với chữ viết tay dày, nét
+    chữ chạm nhau và chạm đường chia cột, cả trang dính thành một vùng. Chỉ tìm
+    được 1–7 dòng, không đủ tin cậy.
+  - Profile không cần tách được từng dòng, chỉ cần các dòng song song, nên bền
+    với chữ viết tay và mọi ngôn ngữ.
+Tại sao tỉ lệ mực mà không đếm số ô có chữ?
+  - Chữ cong trải qua nhiều ô hơn chữ thẳng. Đếm ô sẽ từ chối nhầm kết quả nắn
+    tốt [ĐÃ ĐO: trang mẫu 83 cặp ô trước, 66 cặp ô sau khi nắn hoàn hảo].
+    Tỉ lệ mực gần như không đổi theo độ cong (0,123 so với 0,125).
+Kiểm chứng [ĐÃ ĐO]:
+  - Trang tổng hợp: độ cong tăng đều theo mức cong (strength 0 → 0,12:
+    0,46 → 5,2 → 10,2 → 13,0 px).
+  - anh1 (ghi chép gấp đôi): 9,7 px → 2,7 px. anh2: 4,1 px → 2,1 px.
+    Lượng mực giữ được 92–94%.
+  - anh3, anh4 (biểu mẫu, hóa đơn) không đổi vì đi nhánh đường kẻ 1.4.
+Nếu chọn khác:
+  - Ngưỡng 80% chặt hơn (ví dụ 60%): ít nhận UVDoc hơn, an toàn hơn nhưng bỏ lỡ
+    cải thiện vừa phải.
+  - Lỏng hơn (ví dụ 95%): nhận cả những thay đổi nhỏ, có thể chỉ là nhiễu đo.
+  - Các ngưỡng (CURVATURE_GAIN, INK_RETENTION) nên chỉnh trên tập validation.
+Thế nào là tốt: độ cong sau nắn dưới khoảng 2–3 px ở chiều rộng 1000 px; không
+mất ký tự sát lề.
+
+1.5 Nắn cong cổ điển theo dòng chữ  (dewarp_classic.py, chế độ classical)
+--------------------------------------------------------------------------
+Làm gì:
+  - Ngưỡng thích nghi Gaussian để tách mực.
+  - Phép đóng ngang để nối các ký tự thành dòng.
+  - Khớp đa thức bậc 2 cho từng dòng, nội suy độ lệch dọc giữa các dòng.
+Tại sao: là baseline cổ điển, không cần dữ liệu huấn luyện, dễ giải thích.
+Hạn chế [ĐÃ ĐO] khi chạy kịch bản 1 trên ảnh demo:
+  - Sai số còn cao hơn ảnh không nắn.
+  - Hướng hiệu chỉnh gần như không tương quan với hướng cần nắn (hệ số tương
+    quan từ −0,4 đến 0,3).
+  - Nguyên nhân: đa thức chỉ được khớp trên đoạn có chữ, nhưng lại ngoại suy ra
+    toàn bộ chiều rộng trang. Dòng chữ chỉ chiếm nửa trái trang, nên phần ngoại
+    suy bên phải phình to.
+  - Cách sửa: chỉ áp dụng độ lệch trong khoảng x có chữ, ngoài khoảng đó giữ
+    hằng số.
+Nếu chọn khác:
+  - Đa thức bậc 1: chỉ sửa được độ nghiêng, không sửa được độ cong.
+  - Đa thức bậc 3: khớp sát hơn nhưng ngoại suy càng nguy hiểm.
+  - Tham số "degree" quét được trong kịch bản 3.
+Điều kiện chạy: cần ít nhất 3 dòng chữ đáng tin cậy. Ảnh ít chữ hoặc bảng phức
+tạp sẽ không được nắn (pipeline giữ nguyên ảnh).
+
+1.6 Chỉnh nghiêng (deskew)  (deskew.py)
+---------------------------------------
+Làm gì: ước lượng góc nghiêng bằng một trong ba cách, rồi xoay bù (giới hạn
+±12°).
+  - Hough: trung vị góc của các đoạn thẳng gần ngang trên ảnh biên Canny.
+  - Projection profile: thử từng góc, chọn góc mà tổng theo hàng có phương sai
+    lớn nhất (dòng chữ thẳng thì hàng có chữ và hàng trống tách bạch nhất).
+  - minAreaRect: hình chữ nhật nhỏ nhất bao vùng mực.
+Tại sao có ba cách: mỗi cách mạnh trong một tình huống khác nhau. Hough cần
+đường thẳng dài, projection cần nhiều dòng chữ, minAreaRect cần nền sạch.
+Kết quả [ĐÃ ĐO]:
+  - Hough rất nhạy. Chỉ dịch ảnh 1 px hoặc đổi σ làm mượt ±5%, góc ước lượng
+    trên anh1 nhảy từ −1,02° đến 2,44° (biên độ khoảng 3,5°).
+  - Đây là điểm yếu có sẵn của phương pháp. Nó cũng là phát hiện có giá trị
+    cho báo cáo: nên ưu tiên "projection", hoặc lấy kết quả đồng thuận của
+    nhiều phương pháp.
+Thế nào là tốt: với ảnh xoay biết trước 5°, sai số dưới 0,5°
+(tests/test_classical.py đang chấp nhận dưới 2°). Góc phải ổn định khi đầu vào
+thay đổi rất nhỏ.
+
+1.7 Khử bóng  (shadow_removal.py, scan.py: whiten_paper)
+--------------------------------------------------------
+Làm gì: ước lượng ảnh nền L (giấy không có mực) rồi chia ảnh cho nền:
+R ≈ I / L.
+  - Chế độ classical: giãn nở 5×5 để xóa nét mực, rồi lọc trung vị nhân lớn
+    (khoảng 3,5% cạnh ngắn).
+  - Chế độ scan: phép đóng với nhân ellipse, làm mượt Gaussian, chia riêng từng
+    kênh màu để giữ màu mực. Dưới bảng dùng cửa sổ nhỏ hơn để bám nếp gấp.
+Tại sao:
+  - Bóng là thành phần nhân và biến thiên chậm, nên phép chia loại bỏ nó trực
+    tiếp.
+  - Giãn nở / phép đóng xóa nét mực tối trước khi ước lượng nền, nên nền không
+    bị kéo tối theo chữ.
+Nếu chọn khác:
+  - Lọc đồng hình (homomorphic: log → thông cao → exp): cùng ý tưởng nhưng làm
+    trong miền tần số, khó chỉnh vùng nếp gấp sắc. [DỰ KIẾN] Kém hơn chia nền
+    khi bóng có biên cứng.
+  - Chỉ dùng CLAHE: tăng tương phản cục bộ nhưng không xóa được bóng, và vùng
+    bóng còn bị khuếch đại nhiễu.
+  - Nhân ước lượng nền quá nhỏ: nét chữ đậm hoặc to bị coi là nền, chữ bị bạc
+    màu.
+  - Nhân quá lớn: không bám theo bóng có biên cứng, để lại quầng.
+  - Kích thước nhân quét được trong kịch bản 3.
+Thế nào là tốt:
+  - Nền giấy đồng đều. Độ lệch chuẩn độ sáng của nền thấp; chỉ số shadow_score
+    trong diagnose.py giảm.
+  - Chữ không bị bạc. PSNR/SSIM tăng trên tập tổng hợp có bóng.
+
+1.8 Khử nhiễu  (denoise.py)
+---------------------------
+Sáu bộ lọc đều viết theo công thức (trừ NLM):
+  - Mean: trung bình cửa sổ. Làm mờ cả chữ.
+  - Gaussian: trung bình có trọng số exp(−d²/2σ²). Mờ ít hơn mean nhưng vẫn mất
+    biên.
+  - Median: trung vị cửa sổ. Rất tốt với nhiễu muối tiêu, nhưng có thể xóa nét
+    rất mảnh.
+  - Bilateral (mặc định): trọng số = khoảng cách không gian × khác biệt màu.
+    Điểm ảnh khác màu nhiều (biên chữ) gần như không bị trộn, nên giữ biên.
+  - Wiener không gian: làm mượt mạnh ở vùng phẳng, giữ nguyên vùng có phương sai
+    cao (chữ).
+  - NLM: trung bình các patch giống nhau trên toàn vùng tìm kiếm. Chất lượng cao
+    nhưng chậm.
+Tại sao mặc định bilateral: cân bằng giữa giữ biên chữ, tốc độ và độ ổn định.
+Nếu chọn khác [DỰ KIẾN, kiểm chứng bằng scripts/compare_filters.py]:
+  - Nhiễu Gaussian: NLM và bilateral cho PSNR cao nhất; mean và Gaussian thấp vì
+    làm mờ chữ.
+  - Nhiễu muối tiêu: median thắng rõ; bilateral gần như không xử lý được (điểm
+    muối khác màu nên bị coi là "biên").
+  - Nhiễu JPEG: chênh lệch giữa các bộ lọc nhỏ.
+Thế nào là tốt: PSNR/SSIM cao hơn ảnh nhiễu, sharpness (độ nét Sobel) không giảm
+quá nhiều. Báo cả thời gian chạy, vì NLM có thể chậm gấp hàng chục lần.
+
+1.9 Khử mờ  (deblur.py)
+-----------------------
+Làm gì:
+  - Unsharp mask (mặc định): I + a·(I − G*I), làm nét an toàn.
+  - Wiener tần số: F = G·H*/(|H|² + K), với H là phổ của PSF (hàm lan truyền
+    điểm).
+  - Richardson–Lucy: lặp nhân f ← f·[(g/(f*h)) * h̃].
+Tại sao mặc định unsharp: Wiener và Richardson–Lucy cần biết PSF. Ước lượng PSF
+từ một ảnh là bài toán thiếu xác định, và ước lượng FFT trong frequency.py chỉ
+là gợi ý hướng.
+Nếu chọn khác:
+  - Wiener với PSF đúng: phục hồi được chi tiết thật, PSNR tăng.
+  - Wiener với PSF sai (sai độ dài hoặc hướng): xuất hiện vân sóng (ringing)
+    quanh chữ, PSNR có thể thấp hơn ảnh mờ.
+  - K quá nhỏ: khuếch đại nhiễu. K quá lớn: gần như không làm nét.
+  - Richardson–Lucy lặp quá nhiều lần: khuếch đại nhiễu, chữ có viền giả.
+  - Thí nghiệm hay cho báo cáo: tạo ảnh mờ với PSF độ dài 7 px, rồi khử mờ bằng
+    PSF dài 3–15 px. Vẽ PSNR theo độ dài PSF, đỉnh phải nằm ở 7 px.
+Thế nào là tốt: PSNR tăng so với ảnh mờ, không có vân sóng, CER giảm.
+
+1.10 Kiểu ảnh xuất và nhị phân hóa  (binarize.py)
+--------------------------------------------------
+Ba kiểu:
+  - magic-color: giữ màu mực, nền trắng. Phù hợp con dấu đỏ, chữ ký xanh.
+  - soft-bw: ảnh xám, đường cong tông màu (gamma 1,15). Giữ được nét mảnh.
+  - sauvola: nhị phân, ngưỡng cục bộ T = m·[1 + k·(s/128 − 1)].
+Tại sao Sauvola:
+  - Ngưỡng toàn cục (Otsu) chỉ có một giá trị cho cả trang. Vùng bóng còn sót sẽ
+    đen kịt hoặc chữ ở vùng sáng bị mất.
+  - Sauvola tính ngưỡng theo trung bình m và độ lệch chuẩn s cục bộ, nên thích
+    nghi với ánh sáng không đều. Thành phần s làm ngưỡng thấp xuống ở vùng nền
+    phẳng, nên nền ít bị lấm tấm hơn ngưỡng Niblack.
+Nếu chọn khác:
+  - Otsu toàn cục: hỏng khi còn bóng.
+  - Niblack: nền nhiều đốm đen.
+  - Cửa sổ Sauvola quá nhỏ: chữ to bị rỗng ruột. Quá lớn: trở về gần ngưỡng toàn
+    cục.
+  - k lớn: chữ mảnh, nét đứt. k nhỏ: nét đậm, nền bẩn.
+  - window và k quét được trong kịch bản 3, đo bằng CER.
+CLAHE: cân bằng histogram từng ô 8×8, có giới hạn để không khuếch đại nhiễu.
+Dùng khi bật "contrast".
+Thế nào là tốt [ĐÃ ĐO trên 16 vùng chữ in của anh3, 284 ký tự]:
+  - Ảnh gốc: CER 9,15%. Sau xử lý: khoảng 1,8–3,9% tùy kiểu xuất và lần chạy.
+  - Kiểu xuất cho CER thấp nhất thay đổi theo lần chạy, do GrabCut không tất
+    định (mục 1.2).
+
+1.11 OCR và PDF  (src/ocr.py)
+-----------------------------
+Dùng Tesseract (eng, vie), xuất văn bản và PDF tìm kiếm được.
+Đo bằng:
+  - CER (tỉ lệ lỗi ký tự) = (số ký tự thay + xóa + chèn) / số ký tự chuẩn.
+  - WER: tương tự, tính theo từ.
+Lưu ý: phải thống nhất cách chuẩn hóa (chữ hoa/thường, dấu tiếng Việt, khoảng
+trắng) trước khi so sánh các phương pháp với nhau.
+
+1.12 Mô hình pretrained  (src/models/pretrained_wrappers.py)
+-----------------------------------------------------------
+  - UVDoc pretrained: nắn trang cong 3D, đã kèm trọng số, không train lại.
+    Chỉ chế độ scan tự dùng, và chỉ nhận kết quả khi kiểm tra cổ điển xác nhận
+    có lợi. Có thể bật ở chế độ classical qua --backend-config để đối chứng.
+Phần U-Net / DewarpNet tự train đã được gỡ bỏ: project không còn thành phần
+cần huấn luyện.
+
+1.13 Tự viết bộ lọc theo công thức  (src/classical/filters.py)
+---------------------------------------------------------------
+Tại sao: môn xử lý ảnh yêu cầu hiểu thuật toán. Viết theo công thức chứng minh
+được điều đó, và cho phép giải thích từng dòng code.
+Kiểm chứng [ĐÃ ĐO] (tests/test_filters.py), so với OpenCV/SciPy:
+  - Sobel, Laplacian, median, Otsu, giãn nở/co, bộ lọc 1D: trùng khớp.
+  - Gaussian: lệch tối đa 1 mức xám (do làm tròn).
+  - Canny: trùng khoảng 98% pixel biên trên ảnh thật.
+  - Bilateral: lệch trung bình khoảng 2 mức xám, vì công thức chuẩn dùng khoảng
+    cách màu L2 còn OpenCV dùng L1.
+  - CLAHE: lệch khoảng 0,6 mức xám trên ảnh cỡ thật.
+Vẫn dùng OpenCV cho NLM, trung vị nhân lớn, contour, remap/resize, vì bản numpy
+chậm hơn rất nhiều hoặc đó là phép hình học chứ không phải bộ lọc.
+Cái giá: chạy chậm hơn khoảng 1,5 lần (chế độ scan từ 1–2,5 s lên 1,6–3,4 s mỗi
+ảnh).
+
+
+------------------------------------------------------------------
+PHẦN 2. THẾ NÀO LÀ KẾT QUẢ TỐT?
+------------------------------------------------------------------
+
+Nguyên tắc quan trọng nhất: "tốt" luôn là SO VỚI MỐC.
+  - Luôn báo hàng "input" (ảnh chưa xử lý) bên cạnh mọi phương pháp.
+  - Báo trung bình ± độ lệch chuẩn và số mẫu, không chỉ một ảnh đẹp nhất.
+  - Đếm cả các ca thất bại (không tìm được trang, không nắn được).
+  - Chọn tham số trên tập validation, chỉ báo kết quả cuối trên tập test.
+
+Các ngưỡng dưới đây chỉ để tham khảo, không phải chuẩn bắt buộc:
+
+  Chỉ số          | Ý nghĩa                            | Hướng tốt | Mức tham khảo
+  ----------------+------------------------------------+-----------+------------------------
+  PSNR (dB)       | sai khác pixel với ảnh sạch        | cao hơn   | tăng ≥ 2 dB so với input
+                  |                                    |           | là cải thiện rõ; > 25 dB
+                  |                                    |           | là rất sát ảnh sạch
+  SSIM            | giống cấu trúc (độ sáng, tương     | cao hơn   | > 0,85 tốt; > 0,95 gần
+                  | phản, cấu trúc)                    |           | như giống hệt
+  ld_map_epe_px   | sai số lưới nắn, tính bằng pixel   | thấp hơn  | < 3 px ở ảnh 512 px là
+                  | (proxy, không phải LD DocUNet)     |           | tốt; phải thấp hơn input
+  CER             | tỉ lệ lỗi ký tự OCR                | thấp hơn  | < 2% rất tốt với chữ in;
+                  |                                    |           | > 10% khó dùng
+  Thời gian (s)   | tốc độ trên cùng máy               | thấp hơn  | vài giây mỗi ảnh trên CPU
+                  |                                    |           | là chấp nhận được
+
+Cảnh báo khi đọc chỉ số:
+  - PSNR/SSIM chỉ hợp lệ khi hai ảnh cùng kích thước và căn chỉnh từng pixel.
+    Không resize ảnh chuẩn để ép điểm.
+  - Ảnh bị dịch 1–2 px thì PSNR tụt mạnh dù mắt người thấy giống hệt. Vì vậy với
+    bài toán nắn hình, sai số lưới (EPE) hoặc CER đáng tin hơn PSNR.
+  - Sharpness (độ nét Sobel) tăng không có nghĩa là tốt hơn: nhiễu cũng làm
+    sharpness tăng.
+
+
+------------------------------------------------------------------
+PHẦN 3. KỊCH BẢN CỦA BẠN: ẢNH CONG SO VỚI ẢNH CHỤP PHẲNG
+------------------------------------------------------------------
+
+Ý tưởng: chụp cùng một tờ giấy hai lần. Ảnh A chụp khi giấy phẳng, dùng làm ảnh
+tham chiếu. Ảnh B chụp khi giấy bị làm cong. Nếu hệ thống nắn tốt, kết quả xử
+lý B phải giống A.
+
+Đây là thí nghiệm rất tốt vì dùng ảnh thật thay vì ảnh tổng hợp. Nhưng có ba bẫy
+cần tránh.
+
+3.1 Cách chụp
+-------------
+  - Cùng tờ giấy, cùng điện thoại, cùng chỗ, cùng ánh sáng. Tốt nhất dùng giá đỡ
+    và chụp từ phía trên.
+  - Ảnh A: giấy ép phẳng (đè kính hoặc sách lên mép).
+  - Ảnh B: chụp nhiều mức cong, mỗi mức một ảnh:
+        B1 cong nhẹ (uốn một chiều)
+        B2 cong mạnh (cuộn như trang sách mở)
+        B3 có nếp gấp
+        B4 vừa cong vừa chụp nghiêng
+  - Lặp lại với khoảng 5–10 tờ khác nhau: thư chữ thuần, biểu mẫu có đường kẻ,
+    hóa đơn có bảng, trang tiếng Việt.
+  - Ghi chú cho mỗi ảnh: loại giấy, mức cong, điều kiện ánh sáng.
+
+3.2 Bẫy 1: phải xử lý cả ảnh A
+------------------------------
+Không so kết quả xử lý của B với ảnh A thô. Nếu làm vậy, bạn đang đo cả khác
+biệt về làm trắng nền, cắt lề, tông màu, chứ không riêng phần nắn.
+Cách đúng: chạy cùng chế độ (ví dụ scan, kiểu magic-color hoặc soft-bw) cho cả A
+và B, rồi so:
+
+    scan(B)   so với   scan(A)    <- đo hiệu quả của hệ thống
+    B thô     so với   scan(A)    <- mốc "chưa nắn"
+
+Muốn tách riêng phần nắn hình học, có thể tắt khử bóng khi so sánh.
+
+3.3 Bẫy 2: hai ảnh không căn chỉnh từng pixel
+---------------------------------------------
+scan(A) và scan(B) khác nhau về kích thước và vị trí vài pixel, nên không thể
+tính PSNR/SSIM trực tiếp. Phải căn chỉnh trước:
+  1. Đưa hai ảnh về cùng chiều rộng (ví dụ 1000 px).
+  2. Tìm điểm đặc trưng tương ứng (ORB hoặc SIFT) giữa hai ảnh.
+  3. Ước lượng homography bằng RANSAC (cv2.findHomography), rồi warp B về khung
+     của A.
+     Homography chỉ sửa sai lệch TOÀN CỤC (dịch, xoay, tỉ lệ, phối cảnh). Phần
+     sai lệch còn lại sau bước này chính là độ cong mà hệ thống chưa nắn được.
+     Đó là thứ cần đo.
+  4. Đo phần sai lệch còn lại bằng optical flow dày (cv2.calcOpticalFlowFarneback)
+     giữa A và B đã căn chỉnh. Độ lớn flow ở mỗi pixel là "B còn lệch so với A
+     bao nhiêu pixel".
+     Đây là phiên bản ảnh thật của ld_map_epe_px trong kịch bản 1.
+     Báo trung vị và phân vị 90 của độ lớn flow, chỉ tính trên vùng có chữ.
+
+(Lưu ý: project hiện CHƯA có script cho phần căn chỉnh này. Cần viết thêm, khoảng
+một script nhỏ.)
+
+3.4 Bẫy 3: GrabCut không tất định
+---------------------------------
+Mỗi lần chạy, kết quả hơi khác (mục 1.2). Chạy mỗi ảnh 3–5 lần rồi báo trung
+bình ± độ lệch chuẩn, hoặc cố định seed trước.
+
+3.5 Đo bằng gì
+--------------
+  a) Sai lệch hình học còn lại (optical flow sau căn chỉnh, đơn vị pixel): chỉ số
+     chính.
+  b) CER: gõ tay văn bản chuẩn của tờ giấy (một lần dùng cho cả A và B). Chạy OCR
+     trên A thô, B thô, scan(A), scan(B).
+     Ưu điểm: không cần căn chỉnh pixel.
+  c) Độ thẳng của dòng chữ: dùng text_line_curvature (mục 1.4b), đơn vị px ở
+     chiều rộng 1000. Không cần ảnh A. So B thô, scan(B) và scan(A).
+  d) SSIM sau căn chỉnh: chỉ số phụ. Nhạy với khác biệt ánh sáng còn sót.
+
+3.6 Bảng kết quả nên có
+-----------------------
+  Ảnh | Mức cong | Flow trung vị (px)   | CER B thô | CER scan(B) | CER scan(A)
+      |          | B thô -> scan(B)     |           |             | (trần trên)
+  ----+----------+----------------------+-----------+-------------+------------
+  T1  | B1 nhẹ   | ...                  | ...       | ...         | ...
+  T1  | B2 mạnh  | ...                  | ...       | ...         | ...
+  ...
+
+Thêm cột ablation để chứng minh từng khối có tác dụng:
+  - Chỉ nắn phối cảnh 4 góc (không nắn theo mép).
+  - Nắn theo mép, không có UVDoc.
+  - Đầy đủ.
+
+3.7 Thế nào là tốt trong kịch bản này
+-------------------------------------
+  - Flow trung vị của scan(B) thấp hơn rõ so với B thô, và càng gần 0 càng tốt.
+    Mức tham khảo: dưới 2–3 px ở chiều rộng 1000 px nghĩa là gần như phẳng.
+  - CER của scan(B) tiến gần CER của scan(A). scan(A) là "trần trên": hệ thống
+    không thể tốt hơn ảnh chụp phẳng.
+    Thước đo gọn để báo cáo: phần khoảng cách được thu hẹp
+        (CER_B_thô − CER_scan_B) / (CER_B_thô − CER_scan_A)
+    Bằng 1 nghĩa là nắn hoàn hảo, bằng 0 nghĩa là không có tác dụng.
+  - Kết quả giảm dần khi mức cong tăng là bình thường. Điều cần chứng minh là
+    đường của hệ thống đi xuống chậm hơn đường của ảnh thô.
+  - Nếp gấp sâu và phần giấy bị che khuất thì không thể khôi phục. Ghi rõ đó là
+    giới hạn, đừng loại khỏi kết quả.
+
+3.8 Liên hệ với kịch bản 1 (ảnh tổng hợp)
+-----------------------------------------
+Kịch bản 1 (scripts/sweep_warp_strength.py) có đáp án chính xác tuyệt đối nhưng
+dùng biến dạng giả. Kịch bản ảnh thật dùng biến dạng thật nhưng đáp án gần đúng
+(ảnh A vẫn có sai khác nhỏ do ánh sáng và phối cảnh).
+Báo cáo cả hai để bù cho nhau: tổng hợp chứng minh có kiểm soát, ảnh thật chứng
+minh dùng được ngoài đời.
+
+
+------------------------------------------------------------------
+PHẦN 4. HẠN CHẾ ĐÃ BIẾT (nên ghi trung thực trong báo cáo)
+------------------------------------------------------------------
+
+  1. GrabCut không tất định, nên kết quả chế độ scan dao động giữa các lần chạy.
+  2. Deskew Hough rất nhạy với thay đổi nhỏ ở đầu vào (dao động khoảng 3,5°).
+  3. dewarp_classic ngoại suy đa thức ra ngoài đoạn có chữ, nên kém hơn không
+     nắn trên ảnh demo.
+  4. Kịch bản 1 trên ảnh demo: UVDoc kém vì ảnh tổng hợp là trang trắng trên nền
+     trắng, không có viền giấy. Cần đặt trang lên nền có màu, đồng thời cập nhật
+     backward map tương ứng.
+  5. Ảnh demo chỉ là chữ máy giống nhau, chỉ dùng để chạy thử chương trình. Cần
+     tài liệu thật đa dạng cho kết quả cuối.
+  6. ld_map_epe_px là chỉ số proxy, không phải LD chính thức của DocUNet.
+  7. Mới có 4 ảnh thật trong data/real_test, quá ít để kết luận thống kê.
+
+
+------------------------------------------------------------------
+PHẦN 5. TÓM TẮT LỆNH
+------------------------------------------------------------------
+
+  Quét một ảnh:
+    python scan.py duong/dan/anh.jpg --style magic-color --output outputs/anh.png
+
+  Kiểm thử:
+    python -m pytest -q
+
+  Kịch bản 1 (độ cong tổng hợp):
+    python -m scripts.sweep_warp_strength --clean data/raw_clean --variants 4
+
+  Ablation (bỏ từng khối, đổi thứ tự):
+    python -m scripts.run_ablation --input <thư mục input> --target <thư mục target>
+
+  So sánh bộ lọc khử nhiễu và bộ lọc biên:
+    python -m scripts.compare_filters --clean data/raw_clean --limit 10
+
+  CER trên các vùng chữ đã đánh dấu:
+    python -m scripts.evaluate_printed_ocr --regions report/annotations/anh3_printed.json \
+      --restored outputs/scan/anh3_magic-color.png --output report/tables/anh3_printed_ocr.csv

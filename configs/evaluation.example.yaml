@@ -10,13 +10,8 @@
   options:
     mode: classical
     deblur_method: wiener
-# Enable after training:
-# - name: hybrid
-#   options:
-#     mode: hybrid
-#     shadow_checkpoint: experiments/checkpoints/shadow_deblur/best.pt
-#     dewarp_checkpoint: experiments/checkpoints/dewarp/best.pt
+# Đối chứng nắn bằng UVDoc pretrained (cần external/UVDoc/model/best_model.pkl):
 # - name: uvdoc
-#   backend_config: configs/pretrained.local.yaml
+#   backend_config: configs/pretrained.example.yaml
 #   options:
-#     mode: hybrid
+#     mode: classical

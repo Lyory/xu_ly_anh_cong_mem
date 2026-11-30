@@ -11,11 +11,9 @@ def main(default_mode="classical"):
     parser = argparse.ArgumentParser(description="Restore one photographed document")
     parser.add_argument("input", type=Path)
     parser.add_argument("--output", type=Path, default=Path("outputs/restored.png"))
-    parser.add_argument("--mode", choices=("classical", "scan", "dl", "hybrid", *SCAN_STYLES), default=default_mode)
+    parser.add_argument("--mode", choices=("auto", "classical", "scan", *SCAN_STYLES), default=default_mode)
     parser.add_argument("--style", choices=SCAN_STYLES, help="Output tone for the scan")
-    parser.add_argument("--shadow-checkpoint")
-    parser.add_argument("--dewarp-checkpoint")
-    parser.add_argument("--backend-config")
+    parser.add_argument("--backend-config", help="YAML UVDoc thay cho dewarp cổ điển (chế độ classical)")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--binarize", action="store_true", help="Select Sauvola when using scan mode")
     parser.add_argument("--adaptive", action="store_true")
@@ -38,9 +36,8 @@ def main(default_mode="classical"):
     modules = {"binarize": args.binarize, "perspective": not args.no_perspective}
     if args.no_deskew:
         modules["deskew"] = False
-    restorer = DocRestorer(args.mode, args.shadow_checkpoint, args.dewarp_checkpoint, args.device,
-                          modules=modules, adaptive=args.adaptive, scan_style=args.style,
-                          max_size=2600 if args.mode == "scan" else 1800, **backends)
+    restorer = DocRestorer(args.mode, args.device, modules=modules, adaptive=args.adaptive, scan_style=args.style,
+                          max_size=1800 if args.mode == "classical" else 2600, **backends)
     result = restorer.restore(args.input)
     write_rgb(args.output, result["image"])
     for name, image in result["intermediates"].items():

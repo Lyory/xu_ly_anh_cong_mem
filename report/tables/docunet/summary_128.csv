@@ -1,0 +1,7 @@
+config,n,ms_ssim,ld,ad  (128 ảnh chung với UVDoc công bố)
+input,128,0.2502,20.610,0.9838
+classical_geometry,128,0.3390,17.009,0.8652
+scan_geometry,128,0.3800,15.043,0.7257
+scan_full,128,0.3924,15.285,0.6982
+uvdoc,128,0.5594,6.622,0.2943
+uvdoc_published,128,0.5594,6.901,0.2941

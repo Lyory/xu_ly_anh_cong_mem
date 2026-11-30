@@ -1,9 +1,11 @@
 import cv2
 import numpy as np
-from src.classical.edge_detection import detect_edges
+from src.classical.edge_detection import detect_edges, otsu_threshold
+from src.classical.filters import morphological_open
 
 
 def rotate(img, correction):
+    """Xoay ảnh quanh tâm một góc tính bằng độ, phần trống tô trắng."""
     h, w = img.shape[:2]
     matrix = cv2.getRotationMatrix2D(((w-1)/2, (h-1)/2), correction, 1)
     return cv2.warpAffine(img, matrix, (w, h), flags=cv2.INTER_CUBIC,
@@ -13,7 +15,7 @@ def rotate(img, correction):
 def estimate_skew(img, method="hough", max_angle=12):
     """Return OpenCV correction angle (positive counterclockwise), in degrees."""
     gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-    mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV+cv2.THRESH_OTSU)[1]
+    mask = np.where(gray > otsu_threshold(gray), 0, 255).astype(np.uint8)
     if method == "hough":
         lines = cv2.HoughLinesP(detect_edges(img), 1, np.pi/720, threshold=30,
                                minLineLength=max(20, img.shape[1]//8), maxLineGap=15)
@@ -37,7 +39,7 @@ def estimate_skew(img, method="hough", max_angle=12):
             scores.append(np.var(np.sum(rotated.astype(np.float32), axis=1)))
         return float(candidates[np.argmax(scores)]) if np.any(mask) else 0.
     if method == "min_area_rect":
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+        mask = morphological_open(mask, (2, 2))
         y, x = np.nonzero(mask)
         if len(x) < 10:
             return 0.
@@ -48,5 +50,6 @@ def estimate_skew(img, method="hough", max_angle=12):
 
 
 def deskew(img, method="hough"):
+    """Ước lượng góc nghiêng rồi xoay bù nếu góc lớn hơn 0,15°."""
     angle = estimate_skew(img, method)
     return rotate(img, angle) if abs(angle) > .15 else img.copy(), angle

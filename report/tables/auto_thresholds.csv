@@ -1,0 +1,5 @@
+metric,tuned_threshold,tune_balanced_accuracy,used_threshold,tune_accuracy_at_used,test_accuracy_at_used,test_images
+noise_sigma,6.6525,1.0,6.7,1.0,0.9138,696
+impulse_percent,1.0679,1.0,1.1,1.0,0.8851,696
+edge_sharpness,0.0444,0.9821,0.042,0.9821,0.8477,696
+motion_spot,3.1366,1.0,3.6,0.9979,0.991,696

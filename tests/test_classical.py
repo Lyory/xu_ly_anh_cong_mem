@@ -7,6 +7,7 @@ from src.classical.deskew import rotate, estimate_skew, deskew
 from src.classical.detect_document import detect_document, rectify_document
 from src.classical.deblur import deblur
 from src.classical.frequency import motion_psf, fft_spectrum, estimate_motion_psf
+from src.classical.shadow_removal import remove_shadow
 from src.data.degradations import add_warp, add_shadow, add_blur, add_noise_jpeg
 from src.utils import identity_grid, sample_grid
 from src.metrics import image_metrics, local_distortion
@@ -94,9 +95,22 @@ def test_deconvolution_finite(page, method):
     assert output.shape == page.shape and output.dtype == np.uint8
 
 
+@pytest.mark.parametrize('levels', [0, 1, 2])
+def test_frequency_shadow_removal_keeps_paper_color(page, levels):
+    paper = (page.astype(np.float32) * np.array([.9, .85, .8])).astype(np.uint8)  # giấy ngả vàng
+    ramp = np.clip(np.linspace(.3, 1.6, page.shape[1], dtype=np.float32), .45, 1)[None, :, None]  # bóng ở nửa trái
+    output = remove_shadow((paper * ramp).astype(np.uint8), 'frequency', levels=levels)
+    assert output.shape == page.shape and output.dtype == np.uint8
+    background = page[..., 0] == 255
+    left, right = output[:, :60][background[:, :60]], output[:, -60:][background[:, -60:]]
+    np.testing.assert_allclose(left.mean(0), right.mean(0), atol=12)  # hết bóng
+    np.testing.assert_allclose(right.mean(0), paper[0, 0], atol=12)  # giữ màu giấy, không ép về 255
+
+
 def test_metrics_identity_and_map_units(page):
     metrics = image_metrics(page, page)
-    assert metrics['psnr'] == float('inf')
+    assert metrics['psnr'] == float('inf') and metrics['rmse'] == 0
+    assert image_metrics(np.zeros_like(page), np.full_like(page, 10))['rmse'] == pytest.approx(10)
     assert metrics['ssim'] == pytest.approx(1)
     assert metrics['ms_ssim'] == pytest.approx(1)
     base = identity_grid(*page.shape[:2])
@@ -107,13 +121,13 @@ def test_metrics_identity_and_map_units(page):
         image_metrics(page, page[:100])
 
 
-def test_pipeline_stages_and_missing_dl(page):
+def test_pipeline_stages_and_unknown_mode(page):
     result = DocRestorer(modules={'perspective': False, 'deskew': False}, max_size=None).restore(page)
     stages = list(result['intermediates'])
     assert stages.index('denoise') < stages.index('deblur')
     assert result['image'].shape == page.shape
     assert 'scores' in result['metadata']
-    with pytest.raises(ValueError, match='requires'):
+    with pytest.raises(ValueError, match='Unknown mode'):
         DocRestorer(mode='dl')
 
 
@@ -124,17 +138,60 @@ def test_frequency_finite(page):
     assert psf.sum() == pytest.approx(1) and metadata['heuristic']
 
 
-def test_deblur_only_backend_keeps_classical_shadow_removal(page):
-    class DeblurBackend:
-        tasks = ('deblur',)
 
-        def __call__(self, image):
-            return image.copy()
+def _varied_page():
+    """Trang 400×300 nền xám 200 (như ảnh chụp), mỗi dòng một nội dung: tránh trang lặp y hệt từng dòng,
+    loại nội dung tuần hoàn mà cepstrum có thể nhầm thành vệt rung."""
+    rng = np.random.default_rng(7)
+    page = np.full((400, 300, 3), 200, np.uint8)
+    rows = 20 + np.cumsum(rng.integers(20, 28, 16))
+    for i, y in enumerate(int(y) for y in rows[rows < 390]):
+        words = ' '.join(''.join(rng.choice(list('abcdefghkmnoprstuvy'), rng.integers(2, 7))) for _ in range(4))
+        cv2.putText(page, words, (8 + 5 * (i % 4), y), cv2.FONT_HERSHEY_SIMPLEX, .45 + .05 * (i % 3), (20, 20, 20), 1, cv2.LINE_AA)
+    return page
 
-    shadowed = add_shadow(page, np.random.default_rng(5))
-    restorer = DocRestorer('hybrid', restore_backend=DeblurBackend(),
-                          modules={'perspective': False, 'deskew': False, 'dewarp': False, 'denoise': False})
-    result = restorer.restore(shadowed)
-    assert 'shadow' in result['intermediates'] and 'restore_dl' in result['intermediates']
-    assert 'deblur' not in result['intermediates']
-    assert result['image'].mean() > shadowed.mean()
+
+def test_auto_plan_detects_noise_impulse_and_blur():
+    from src.diagnose import auto_plan
+    rng = np.random.default_rng(0)
+    page = _varied_page()
+    clean = auto_plan(page)
+    assert clean['denoise'] is None and not clean['blurry']
+    noisy = np.clip(page + rng.normal(0, 15, page.shape), 0, 255).astype(np.uint8)
+    assert auto_plan(noisy)['denoise'] == 'bilateral'
+    impulse = page.copy()
+    mask = rng.random(page.shape[:2])
+    impulse[mask < .015], impulse[mask > .985] = 0, 255  # muối trên giấy 200 chỉ lệch 55 mức, không được đếm
+    assert auto_plan(impulse)['denoise'] == 'median'
+    blurred = auto_plan(cv2.GaussianBlur(page, (7, 7), 1.5))
+    assert blurred['blur'] in ('gaussian', 'defocus') and blurred['sharpen']['method'] == 'wiener'
+    assert clean['sharpen']['method'] == 'unsharp'
+    from src.classical.frequency import motion_psf
+    motion = auto_plan(cv2.filter2D(page, -1, motion_psf(11, 30)))
+    assert motion['blur'] == 'motion' and abs(motion['sharpen']['length'] - 11) <= 1.5
+
+
+def test_cepstrum_estimates_defocus_radius():
+    from src.classical.deblur import disk_psf
+    from src.diagnose import cepstrum_minimum
+    rng = np.random.default_rng(3)
+    texture = cv2.GaussianBlur(rng.uniform(0, 255, (512, 512)).astype(np.float32), (0, 0), .7)
+    for radius in (3, 4, 6):
+        blurred = cv2.filter2D(texture, -1, disk_psf(radius))
+        assert abs((cepstrum_minimum(np.clip(blurred, 0, 255).astype(np.uint8)) + 1) / 2 - radius) <= .5
+
+
+def test_document_detection_ignores_frames_printed_on_page():
+    page = np.full((400, 300, 3), 235, np.uint8)  # trang chiếm hết khung, có khung hình in bên trong
+    cv2.rectangle(page, (30, 210), (270, 380), (40, 40, 40), 3)
+    cv2.rectangle(page, (60, 240), (240, 350), (90, 90, 90), -1)
+    assert detect_document(page) is None
+
+
+def test_auto_mode_records_decisions(page):
+    page = np.where(page == 255, 200, page).astype(np.uint8)
+    noisy = np.clip(page + np.random.default_rng(1).normal(0, 15, page.shape), 0, 255).astype(np.uint8)
+    result = DocRestorer('auto', max_size=None).restore(noisy)
+    stages = list(result['intermediates'])
+    assert result['metadata']['auto']['denoise'] == 'bilateral'
+    assert stages.index('denoise') < stages.index('shadow') and 'scan_style' in stages

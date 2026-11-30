@@ -3,12 +3,11 @@
 ## 1. Mục tiêu và phạm vi
 
 Xây dựng hệ thống khôi phục khả năng đọc và OCR từ ảnh chụp tài liệu. So sánh
-phương pháp xử lý ảnh cổ điển, mạng tự huấn luyện và mô hình pretrained. Đầu ra
+phương pháp xử lý ảnh cổ điển với mô hình pretrained (UVDoc) và các phương pháp đã công bố. Đầu ra
 gồm ảnh phục hồi, các bước trung gian, văn bản OCR và PDF tìm kiếm được.
 
-Project đã có mã nguồn cho toàn bộ luồng. Chất lượng trên dữ liệu thực chưa được
-xác nhận khi chưa thu thập tập ảnh thật, train đầy đủ và tải pretrained weights.
-Các số liệu kiểm tra bằng ảnh tự sinh chỉ chứng minh chương trình hoạt động.
+Hệ thống không có thành phần cần huấn luyện. Phần U-Net/DewarpNet tự train trong các phiên bản trước
+đã được gỡ bỏ. Chất lượng được đánh giá trên các bộ dữ liệu công khai có GT (Jung, OSR, RDD, DocUNet).
 
 ## 2. Cơ sở lý thuyết
 
@@ -36,6 +35,9 @@ cục; dewarp xử lý độ cong cục bộ bằng trường tọa độ.
 Ước lượng nền bằng dilation và median rồi chia ảnh cho nền giảm biến thiên ánh
 sáng chậm. Homomorphic chuyển nhân chiếu sáng thành cộng trong log, loại thành
 phần tần số thấp. Hai cách có thể xóa nét nhạt hoặc làm sai màu nếu nền chứa hình.
+Cách thứ ba, `frequency`, dựa trên FSENet (Li và cs., ICCV 2023). Ảnh được tách bằng tháp
+Laplacian, nền chỉ ước lượng trên dải tần thấp, rồi mỗi dải được nhân với hệ số *màu giấy / nền*.
+Màu giấy đích lấy từ vùng giấy được chiếu sáng, thay vì ép về 255.
 
 Mean/Gaussian làm trơn và có thể mất chữ nhỏ. Median bền với xung muối tiêu;
 bilateral dùng trọng số không gian và cường độ để giữ biên; NLM tìm patch giống
@@ -50,13 +52,11 @@ dòng chữ cũng tạo hướng phổ nên ước lượng PSF dễ nhầm. Wie
 nhiễu. Khử nhiễu trước deconvolution giúp hạn chế khuếch đại nhiễu; unsharp là
 baseline tăng nét, không phục hồi thông tin đã mất.
 
-### 2.3 Mạng học sâu
+### 2.3 Mô hình pretrained UVDoc
 
-U-Net attention dùng bốn mức downsample, skip có attention gate và dự đoán residual
-RGB. Loss gồm L1, SSIM, VGG16 đóng băng tùy chọn và sai khác Sobel magnitude.
-DewarpNet ResNet18 dự đoán flow chuẩn hóa hai kênh; cộng identity grid và lấy mẫu
-bằng `grid_sample(align_corners=True)`. Loss map có supervision tổng hợp, kết hợp
-sai số ảnh đã unwarp và độ trơn flow. Không dùng trọng số ngẫu nhiên làm đối chứng.
+UVDoc (pretrained, không train lại) dự đoán lưới lấy mẫu ngược để nắn trang cong. Mô hình chỉ được dùng
+trong chế độ quét và chỉ được nhận khi kiểm tra cổ điển xác nhận có lợi: các đường kẻ còn thẳng, hoặc độ
+cong dòng chữ giảm và lượng mực được giữ lại.
 
 ## 3. Thiết kế thực nghiệm
 
@@ -65,9 +65,8 @@ sai số ảnh đã unwarp và độ trơn flow. Không dùng trọng số ngẫ
 2. Chụp 100–150 ảnh thực: trang phẳng, cuộn sách, bóng mềm/cứng, motion blur,
    nhiều mức nhiễu; chép text chuẩn UTF-8 và ghi thiết bị, ánh sáng, loại suy giảm.
 3. Chọn siêu tham số và ngưỡng chẩn đoán trên validation; chỉ đánh giá test cuối.
-4. So sánh input, classical, U-Net, DewarpNet, hybrid, UVDoc và NAFNet khi có weight.
-5. Ablation bỏ dewarp/shadow/denoise/deblur với classical; bỏ khối restore_dl với
-   U-Net hợp nhất; thử đổi thứ tự denoise/deblur, shadow/dewarp.
+4. So sánh input, classical, chế độ scan, UVDoc và các phương pháp đã công bố.
+5. Ablation bỏ dewarp/shadow/denoise/deblur với classical; thử đổi thứ tự denoise/deblur, shadow/dewarp.
 6. Thí nghiệm bộ lọc dùng cùng ảnh nhiễu cho mọi phương pháp. Báo mean/std và
    thời gian trên cùng máy; contour báo detection rate và corner error, tránh
    chỉ báo lỗi trên những ảnh tìm được biên mà bỏ qua các ca thất bại.
@@ -90,16 +89,12 @@ cùng implementation khi so sánh. Báo cáo rõ package/version khi đối chi�
 
 ## 5. Kết quả
 
-Không điền số liệu train/test chưa chạy. `tables/validation_smoke.md` ghi kết quả
-kiểm tra chương trình trên ảnh tự sinh sau khi chạy, kèm liên kết bảng CSV và hình.
-Thay phần này bằng thực nghiệm trên tập độc lập sau khi train đầy đủ.
-
 | Thí nghiệm | Bảng đầu ra | Tình trạng cần hoàn tất |
 |---|---|---|
 | Denoise trên cùng nhiễu | denoise_comparison.csv | Chạy trên test sạch đa dạng |
 | Biên khi có bóng | edge_comparison.csv | Hiệu chỉnh validation, đánh giá test |
-| Pipeline tổng hợp | evaluation.csv | Train đầy đủ và giữ test độc lập |
-| Bỏ module/đổi thứ tự | ablation.csv | Thêm checkpoint đã hội tụ |
+| Pipeline tổng hợp | evaluation.csv | Chạy trên test độc lập |
+| Bỏ module/đổi thứ tự | ablation.csv | Chạy trên test độc lập |
 | Ảnh thật, OCR | real.csv | Thu thập ảnh và text chuẩn |
 
 Thử nghiệm trên 16 vùng chữ in của một ảnh chụp tiếng Anh cho CER 9,15% ở ảnh
@@ -107,23 +102,27 @@ gốc, 2,82% với Magic Color, 2,46% với đen trắng mềm và 3,17% với S
 Kết quả giới hạn ở 284 ký tự trong các vùng cắt tay. Xem
 [cấu hình, kết quả và cách tái lập](tables/anh3_printed_ocr.md).
 
+Trên benchmark công khai của Jung et al. (ACCV 2018, 87 ảnh có GT căn pixel), khử bóng
+homomorphic đạt PSNR 19,96 dB. Ảnh gốc là 14,87 dB, Kligler (CVPR 2018) đạt 19,04 dB
+và Water-Filling đạt 23,38 dB. Protocol đã được kiểm chứng bằng cách tái tạo đúng số
+liệu baseline của bài báo. Xem [bảng đầy đủ](tables/jung_shadow.md).
+
+Kiểm tra chéo tập dữ liệu, trình bày theo FSENet (RMSE/PSNR/SSIM): tham số `frequency` được dò trên
+OSR rồi chạy một lần trên hai tập chưa từng thấy. Trên RDD (545 ảnh), PSNR tăng từ 16,17 dB (ảnh gốc)
+lên 22,93 dB, còn `divide` cũ chỉ đạt 12,37 dB. Trên Jung, PSNR đạt 18,99 dB, vẫn kém homomorphic
+(19,61 dB) và Water-Filling (23,38 dB). Xem [phân tích và hình so sánh](tables/shadow_cross_dataset.md).
+
 ## 6. Hạn chế và hướng phát triển
 
 Không thể khôi phục chữ bị che khuất hoặc mất hoàn toàn do mờ. Baseline dewarp
 chỉ mô hình hóa độ cong dọc trên trang nhiều dòng; contour dễ nhầm khi bóng đậm
-hoặc nền gần màu giấy. Synthetic 2D có domain gap với trang cong 3D. Mô hình
-hợp nhất không cho phép ablation riêng hai tác vụ bằng cách tắt một cờ pipeline.
-Pretrained trên ảnh tự nhiên có thể tạo nét giả quanh chữ, cần dùng OCR và kiểm
-tra nội dung chứ không chỉ nhìn ảnh. Giới hạn inference 512 px giảm tài nguyên
-nhưng có thể mất cải thiện ở chữ nhỏ; đánh giá thêm tiled inference nếu cần.
+hoặc nền gần màu giấy. Synthetic 2D có domain gap với trang cong 3D. Khử bóng
+bằng chia nền làm bạc màu các vùng ảnh tối lớn, vì coi chúng là bóng.
 
-Ưu tiên tiếp theo: train U-Net trên GPU, tải UVDoc, đánh giá OCR tiếng Việt, sau
-đó train hình học và thêm dữ liệu tổ hợp. Lưu checkpoint, seed, manifest và bảng
-thử nghiệm để kết quả có thể tái lập.
+Ưu tiên tiếp theo: đánh giá OCR tiếng Việt, thêm Kligler vào kiểm tra chéo, thêm dữ liệu
+tổ hợp. Lưu seed, manifest và bảng thử nghiệm để kết quả có thể tái lập.
 
 ## Tài liệu tham khảo
 
 - [UVDoc — code, weights và quy ước grid](https://github.com/tanguymagne/UVDoc).
-- [DocTr — geometric unwarping và illumination](https://github.com/fh2019ustc/DocTr).
-- [NAFNet — inference và pretrained restoration](https://github.com/megvii-research/NAFNet).
 - [PyTorch MS-SSIM — loss khả vi](https://github.com/VainF/pytorch-msssim).

@@ -139,3 +139,47 @@ def test_local_form_refinement_discards_global_rescale_and_translation():
     prediction = np.stack((.91*x + .04, .94*y - .03), axis=-1)
     refined = refine_lower_form(page, prediction, (.16, .88))
     np.testing.assert_array_equal(refined, page)
+
+
+def _text_page(height=460, width=580):
+    page = np.full((height, width, 3), 236, np.uint8)
+    for index, y in enumerate(range(30, height-20, 26)):
+        cv2.putText(page, f"note {index:02d} handwriting sample xyz", (18, y),
+                    cv2.FONT_HERSHEY_SIMPLEX, .62, (40, 50, 120), 2)
+    return page
+
+
+def test_text_line_curvature_grows_with_warp_strength():
+    from src.classical.dewarp_classic import text_line_curvature
+    from src.data.degradations import add_warp
+    page = _text_page()
+    scores = [text_line_curvature(add_warp(page, np.random.default_rng(3), strength=s, perspective=False)[0])
+              for s in (0, .04, .08, .12)]
+    values = [score["curvature_px"] for score in scores]
+    assert values[0] < 1.5 and values == sorted(values) and values[-1] > 5
+    assert all(score["text_pairs"] >= 20 for score in scores)
+
+
+def test_scan_accepts_uvdoc_for_plain_text_only_when_lines_straighten():
+    from src.classical.scan import rectify_paper
+    from src.data.degradations import add_warp
+    from src.utils import identity_grid
+    clean = _text_page()
+    curved = add_warp(clean, np.random.default_rng(3), strength=.12, perspective=False)[0]
+    photo = np.full((620, 720, 3), 40, np.uint8)
+    photo[80:540, 70:650] = curved
+
+    def fake_dewarper(output):
+        def dewarp(region):
+            h, w = region.shape[:2]
+            return cv2.resize(output, (w, h)), identity_grid(h, w)
+        return dewarp
+
+    _, accepted = rectify_paper(photo, fake_dewarper(clean))
+    _, rejected = rectify_paper(photo, fake_dewarper(curved))
+    cropped = clean.copy()
+    cropped[:, 200:] = 236
+    _, lost_text = rectify_paper(photo, fake_dewarper(cropped))
+    assert accepted["text_dewarper"] == "uvdoc" and accepted["text_curvature"]["accepted"]
+    for geometry in (rejected, lost_text):
+        assert "text_dewarper" not in geometry and not geometry["text_curvature"]["accepted"]

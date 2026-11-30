@@ -1,0 +1,35 @@
+# Benchmark khử bóng kiểu FSENet/SD7K: RMSE/PSNR/SSIM theo từng tập + hình so sánh.
+# Chạy: python -m scripts.shadow_benchmark
+# OSR là tập dò tham số (scripts/tune_shadow.py). Jung, RDD, Kligler chưa từng dùng khi dò (cross-dataset).
+datasets:
+  - {name: OSR, role: tune, input: data/tune/shadow_osr/input, target: data/tune/shadow_osr/target}
+  - {name: Jung, role: test, input: data/test/shadow_jung/input, target: data/test/shadow_jung/target}
+  - {name: RDD, role: test, input: data/test/shadow_rdd/input, target: data/test/shadow_rdd/target}
+  - {name: Kligler, role: test, input: data/test/shadow_kligler/input, target: data/test/shadow_kligler/target}
+
+methods:
+  - name: Input
+  # Output gốc của tác giả, chỉ có trên Jung (supplementary ACCV 2018).
+  - name: Bako (ACCV'16)
+    outputs: {Jung: data/public/jung/PSNR/PSNR_ACCV}
+  - name: Kligler (CVPR'18)
+    outputs: {Jung: data/public/jung/PSNR/PSNR_CVPR}
+  - name: Rolling ball (ImageJ)
+    outputs: {Jung: data/public/jung/PSNR/PSNR_IMAGEJ/BALL_50}
+  - name: Water-Filling (ACCV'18)
+    outputs: {Jung: data/public/jung/PSNR/PSNR_WATER/K_0.85_KS_5}
+  - name: divide (default)
+    options: {mode: classical}
+  - name: homomorphic (OSR-tuned)
+    options: {mode: classical, shadow_method: homomorphic, shadow_params: {cutoff: 0.005, percentile: 99}}
+  - name: divide (OSR-tuned)
+    options: {mode: classical, shadow_params: {kernel_ratio: 0.05, dilate_size: 3}}
+  # Ablation: màu giấy đích nhưng không dùng tháp (levels=0, ước lượng nền ở độ phân giải gốc).
+  - name: "frequency L=0 (ablation)"
+    options: {mode: classical, shadow_method: frequency,
+              shadow_params: {levels: 0, kernel_ratio: 0.08, dilate_size: 3, paper_percentile: 80}}
+  # Phương pháp đề xuất, tham số dò trên OSR.
+  - name: frequency (ours, OSR-tuned)
+    ours: true
+    options: {mode: classical, shadow_method: frequency,
+              shadow_params: {levels: 1, kernel_ratio: 0.08, dilate_size: 3, paper_percentile: 80}}

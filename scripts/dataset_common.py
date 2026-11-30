@@ -9,12 +9,14 @@ from src.data.degradations import add_shadow, add_blur, add_noise_jpeg, add_warp
 
 
 def generate(task, argv=None):
+    """Sinh tập dữ liệu tổng hợp, chia train/val/test theo tài liệu nguồn và ghi manifest."""
     parser = argparse.ArgumentParser(description=f"Generate paired {task} dataset")
     parser.add_argument("--clean", type=Path, default=Path("data/raw_clean"))
     parser.add_argument("--output", type=Path, default=Path(f"data/synthetic/{task}"))
     parser.add_argument("--variants", type=int, default=5)
     parser.add_argument("--size", type=int, default=512, help="Square training canvas; letterbox, no stretching")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--strength", type=float, default=.07, help="Warp curvature amplitude in [0, .12]")
     args = parser.parse_args(argv)
     if args.variants < 1 or args.size < 32:
         parser.error("variants >= 1 and size >= 32 required")
@@ -52,7 +54,7 @@ def generate(task, argv=None):
             for index in range(args.variants):
                 name = f"{identifier}_{index:03d}"
                 if task == "warp":
-                    degraded, bmap = add_warp(clean, rng)
+                    degraded, bmap = add_warp(clean, rng, strength=args.strength)
                     folder = args.output / split / "bmap"
                     folder.mkdir(parents=True, exist_ok=True)
                     np.save(folder / f"{name}.npy", bmap, allow_pickle=False)
@@ -62,7 +64,7 @@ def generate(task, argv=None):
                 write_rgb(args.output / split / "input" / f"{name}.png", degraded)
                 write_rgb(args.output / split / "target" / f"{name}.png", clean)
                 records.append({"id": name, "split": split, "source": str(path.relative_to(args.clean)), "group": group})
-    metadata = {"task": task, "seed": args.seed, "size": args.size,
+    metadata = {"task": task, "seed": args.seed, "size": args.size, "strength": args.strength,
                 "map_convention": "absolute normalized xy, align_corners=True, clean->warped",
                 "samples": records}
     args.output.mkdir(parents=True, exist_ok=True)
