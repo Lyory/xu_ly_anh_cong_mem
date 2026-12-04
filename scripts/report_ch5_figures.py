@@ -24,6 +24,8 @@ def load(path):
     rows = list(csv.DictReader(path.open(encoding="utf-8")))
     for row in rows:
         for key, value in row.items():
+            if key in ("image", "config", "dataset", "method", "filter", "mode", "metric", "subset"):
+                continue  # float("65_1") == 651.0 trong Python: giữ nguyên cột tên
             try:
                 row[key] = float(value)
             except (TypeError, ValueError):
@@ -108,10 +110,11 @@ def fig_restoration():
         clean = np.mean([r["edge_sharpness"] for r in deblur if r["method"] == "clean (GT)"])
         axes[1].axhline(clean, color="k", ls="--", label=f"ảnh sạch (GT) = {clean:.3f}")
         axes[1].axhline(AUTO_THRESHOLDS["edge_sharpness"], color="r", ls=":", label="ngưỡng mờ Auto")
+        axes[0].set_ylim(18, 31)
         for ax, title in [(axes[0], "PSNR (dB) ↑"), (axes[1], "Độ sắc biên |∇²I|/|∇I| (đặc trưng ch.2)")]:
             ax.set_xticks(range(len(methods)), methods, rotation=25, ha="right", fontsize=8)
             ax.set(title=title)
-            ax.legend(fontsize=8)
+            ax.legend(fontsize=8, loc="upper left", ncol=2)
         fig.suptitle("5.3 Khử mờ: chất lượng phục hồi và độ sắc biên sau xử lý", fontsize=13)
         save(fig, "5_3b_khu_mo.png")
 
@@ -120,7 +123,7 @@ def fig_adaptive():
     rows = load(TAB / "diagnosis.csv")
     if rows:
         datasets = list(dict.fromkeys(r["dataset"] for r in rows))
-        fig, axes = plt.subplots(1, 2, figsize=(15, 6.5))
+        fig, axes = plt.subplots(1, 2, figsize=(10, 6.5))
         for ax, (key, labels) in zip(axes, [("decided_denoise", ["none", "bilateral", "median"]),
                                             ("decided_blur", ["none", "motion", "defocus", "gaussian"])]):
             matrix = np.array([[np.mean([r[key] == v for r in rows if r["dataset"] == d]) * 100 for v in labels]
@@ -128,14 +131,14 @@ def fig_adaptive():
             ax.imshow(matrix, cmap="Blues", vmin=0, vmax=100)
             for (i, j), value in np.ndenumerate(matrix):
                 ax.text(j, i, f"{value:.0f}", ha="center", va="center", color="w" if value > 60 else "k", fontsize=8)
-            ax.set_xticks(range(len(labels)), labels), ax.set_yticks(range(len(datasets)), datasets)
+            ax.set_xticks(range(len(labels)), labels, rotation=30), ax.set_yticks(range(len(datasets)), datasets)
             ax.set(title=f"{key} (% ảnh trong tập)", xlabel="quyết định của Auto")
         fig.suptitle("5.4 Bộ chẩn đoán Auto trên data/test (ngưỡng dò trên tune OSR)", fontsize=13)
         save(fig, "5_4a_ma_tran_chan_doan.png")
     modes = load(TAB / "modes_summary.csv")
     if modes:
         datasets = list(dict.fromkeys(r["dataset"] for r in modes))
-        fig, axes = plt.subplots(1, 2, figsize=(15, 6))
+        fig, axes = plt.subplots(1, 2, figsize=(11, 6.5))
         for ax, metric in zip(axes, ["psnr_star", "ssim"]):
             matrix = np.array([[next(r[metric] for r in modes if r["dataset"] == d and r["config"] == m) for m in MODES]
                                for d in datasets])
@@ -143,7 +146,7 @@ def fig_adaptive():
             ax.imshow(delta, cmap="RdYlGn", vmin=-np.abs(delta).max(), vmax=np.abs(delta).max())
             for (i, j), value in np.ndenumerate(matrix):
                 ax.text(j, i, f"{value:.2f}" if metric == "psnr_star" else f"{value:.3f}", ha="center", va="center", fontsize=8)
-            ax.set_xticks(range(len(MODES)), MODES), ax.set_yticks(range(len(datasets)), datasets)
+            ax.set_xticks(range(len(MODES)), MODES, rotation=30), ax.set_yticks(range(len(datasets)), datasets)
             ax.set(title=f"{'PSNR* (dB)' if metric == 'psnr_star' else 'SSIM'} · màu = chênh lệch so với input")
         fig.suptitle("5.4 Ba chế độ trên từng loại suy giảm (tắt phối cảnh/chỉnh nghiêng để giữ tọa độ)", fontsize=13)
         save(fig, "5_4b_che_do_theo_tap.png")
@@ -180,7 +183,8 @@ def fig_ablation_sensitivity():
         ax.set(xlabel="PSNR* (dB)", xlim=(min(base, min(r["psnr_star"] for r in items)) - 1,
                                          max(r["psnr_star"] for r in items) + 3))
         ax.legend(loc="lower right")
-        ax.set_title("5.6 Ablation trên tập suy giảm kết hợp (bóng + mờ + nhiễu, 87 ảnh). Δ so với cấu hình đầy đủ cùng chế độ")
+        fig.suptitle("5.6 Ablation trên tập suy giảm kết hợp (bóng + mờ + nhiễu σ=10, 87 ảnh)\n"
+                     "Δ so với cấu hình đầy đủ cùng chế độ; xanh = Auto, cam = Cổ điển", fontsize=12)
         save(fig, "5_6a_ablation.png")
     wiener = load(TAB / "sensitivity_wiener.csv")
     bilateral = load(TAB / "sensitivity_bilateral.csv")
@@ -246,7 +250,7 @@ def fig_timing():
         left += widths
     axes[0].set_yticks(range(len(summary)), [r["mode"] for r in summary])
     axes[0].set(title="Thời gian trung bình theo bước (giây/ảnh, 130 ảnh DocUNet)", xlabel="giây")
-    axes[0].legend(fontsize=8, ncol=4)
+    axes[0].legend(fontsize=8, ncol=4, loc="upper center", bbox_to_anchor=(.5, -.18))
     for mode in ["classical", "scan", "auto"]:
         items = [r for r in scaling if r["mode"] == mode]
         axes[1].plot([r["megapixels"] for r in items], [r["seconds"] for r in items], "o-", label=mode)

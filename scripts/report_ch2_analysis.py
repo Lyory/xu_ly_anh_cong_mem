@@ -235,7 +235,9 @@ def fig_geometry():
 def fig_illumination(stats):
     image, target = read_rgb(TUNE / "input" / SAMPLE), read_rgb(TUNE / "target" / SAMPLE)
     light = illumination(image, target)
-    row = int(np.argmin(light.mean(1)))
+    # Hàng cắt qua biên bóng rõ nhất: L thay đổi nhiều nhất theo chiều ngang (bỏ 10 % mép trên/dưới).
+    margin = light.shape[0] // 10
+    row = margin + int(np.argmax(np.ptp(light[margin:-margin], axis=1)))
     fig, axes = plt.subplots(2, 3, figsize=(16, 8))
     axes[0, 0].imshow(image), axes[0, 0].axhline(row, color="r", lw=1), off(axes[0, 0], "(a) Ảnh có bóng I (OSR 011_011)")
     im = axes[0, 1].imshow(light, cmap="gray", vmin=0, vmax=1.2)
@@ -318,11 +320,13 @@ def fig_blur(blur_rows):
              "Chuyển động 9 px, 30°": (cv2.filter2D(clean, -1, motion_psf(9, 30), borderType=cv2.BORDER_REFLECT), motion_psf(9, 30))}
     fig, axes = plt.subplots(5, 4, figsize=(15, 17))
     crop = (slice(180, 280), slice(300, 450))
+    # Hàng đi qua nét chữ: phương sai lớn nhất trong vùng cắt của ảnh sạch.
+    text_row = int(np.argmax(gray(np.clip(clean, 0, 255).astype(np.uint8))[crop].std(1)))
     for col, (label, (image, psf)) in enumerate(kinds.items()):
         image = np.clip(image, 0, 255).astype(np.uint8)
         g = gray(image)
         axes[0, col].imshow(image[crop]), off(axes[0, col], label)
-        row = g[crop][50].astype(np.float32)
+        row = g[crop][text_row].astype(np.float32)
         axes[1, col].plot(row, "k", lw=1), axes[1, col].set_ylim(0, 255)
         axes[1, col].set_title(f"Profile một hàng · sharpness = {edge_sharpness(_analysis_gray(image)):.3f}", fontsize=9)
         magnitude = np.hypot(cv2.Sobel(g.astype(np.float32), cv2.CV_32F, 1, 0), cv2.Sobel(g.astype(np.float32), cv2.CV_32F, 0, 1))

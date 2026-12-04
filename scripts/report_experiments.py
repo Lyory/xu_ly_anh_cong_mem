@@ -238,7 +238,7 @@ def run_filters(_):
     write_markdown(TABLES / "filters.md", "So sánh bộ lọc khử nhiễu trên cùng ảnh nhiễu (87 ảnh Jung mỗi tập)",
                    summary, ["dataset", "filter", "psnr", "ssim", "edge_f1", "residual_sigma", "ms"],
                    "edge_f1: F1 biên Canny so với GT (dung sai 1 px), đo bảo toàn biên. residual_sigma: σ nhiễu "
-                   "Immerkær ước lượng trên ảnh ra (GT sạch ≈ giá trị hàng clean). ms: thời gian lọc một ảnh.")
+                   "Immerkær ước lượng trên ảnh ra (GT sạch ≈ giá trị hàng clean). ms: thời gian lọc một ảnh 615×452, đo khi 16 tiến trình chạy song song (chỉ để so sánh tương đối).")
 
 
 # --------------------------------------------------------------- deblur ----
