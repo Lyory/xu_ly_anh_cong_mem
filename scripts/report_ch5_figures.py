@@ -33,11 +33,12 @@ def load(path):
     return rows
 
 
-def save(fig, name):
+def save(fig, name, folder=None):
+    folder = folder or FIG
     fig.tight_layout(rect=(0, 0, 1, .95))
-    fig.savefig(FIG / name, dpi=170)
+    fig.savefig(folder / name, dpi=170)
     plt.close(fig)
-    print(FIG / name)
+    print(folder / name)
 
 
 def values(rows, key, **where):
@@ -278,6 +279,175 @@ def fig_failures():
     fig.suptitle("5.7 Ca thất bại: 3 ảnh DocUNet mà chế độ Tự động làm CER tăng nhiều nhất (chọn tự động)", fontsize=12)
     save(fig, "5_7b_ca_that_bai.png")
 
+# ------------------------------------------------------------ v1 vs v2 ----
+V2_TAB, V2_FIG = Path("report/tables/v2"), Path("report/figures/v2")
+# Bảng màu mặc định của skill dataviz, 4 slot đầu theo thứ tự cố định; ảnh vào là xám trung tính. Marker khác nhau
+# để không phân biệt chỉ bằng màu.
+# Thứ tự vẽ: Auto v2 sau cùng để nằm trên khi trùng điểm với v1.
+SERIES = {"input": ("#9c9c9c", "o", "Ảnh vào"), "NLM (OpenCV h=10)": ("#f2a600", "v", "NLM (OpenCV)"),
+          "classical v2": ("#00b894", "^", "Classical v2"), "auto v1": ("#f47230", "s", "Auto v1"),
+          "auto v2": ("#257de0", "D", "Auto v2")}
+CASES = {"combined": "Suy giảm kết hợp (bóng + mờ + nhiễu σ=10)", "gaussian_noise_heavy": "Nhiễu Gaussian σ=30",
+         "motion_blur": "Mờ chuyển động 9 px", "defocus_blur_heavy": "Mờ mất nét r=5",
+         "salt_pepper": "Nhiễu muối tiêu 2 %", "shadow_jung": "Bóng thật (Jung)"}
+
+
+def _runs():
+    rows = []
+    for path in sorted(V2_TAB.glob("runs_*.csv")):
+        rows += load(path)
+    return rows
+
+
+def _style(ax):
+    ax.grid(axis="x", color="#e6e6e6", lw=.8)
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+
+
+def fig_v2_summary():
+    """Dot plot SSIM trên 10 tập test: v1 → v2 của Auto, cùng Classical v2, NLM và ảnh vào."""
+    rows = _runs()
+    if not rows:
+        print("bỏ qua: thiếu report/tables/v2/runs_*.csv")
+        return
+    from scripts.report_experiments import PAIRED_SETS
+    mean = lambda d, c: np.mean([r["ssim"] for r in rows if r["dataset"] == d and r["config"] == c])
+    fig, ax = plt.subplots(figsize=(9, 6.5))
+    for i, dataset in enumerate(PAIRED_SETS[::-1]):
+        ax.annotate("", (mean(dataset, "auto v2"), i), (mean(dataset, "auto v1"), i),
+                    arrowprops={"arrowstyle": "->", "color": "#6b6b6b", "lw": 1.2})
+        for config, (color, marker, label) in SERIES.items():
+            ax.plot(mean(dataset, config), i, marker, color=color, ms=9, mec="white", mew=1.5,
+                    label=label if i == 0 else None, zorder=3)
+    ax.set_yticks(range(len(PAIRED_SETS)), PAIRED_SETS[::-1])
+    ax.set_xlabel("SSIM trung bình (cao hơn là tốt hơn)")
+    _style(ax)
+    ax.legend(loc="lower left", frameon=False, fontsize=9)
+    fig.suptitle("Trước và sau cải tiến trên 10 tập test (mũi tên: Auto v1 → v2)", fontsize=12)
+    save(fig, "v2_truoc_sau.png", V2_FIG)
+
+
+def fig_v2_severity():
+    """Small multiples: SSIM theo mức nhẹ/vừa/nặng cho từng loại suy giảm."""
+    rows = _runs()
+    if not rows:
+        return
+    from scripts.report_experiments import SEVERITY_LEVELS
+    fig, axes = plt.subplots(2, 3, figsize=(13, 7.5), sharey=True)
+    for ax, (name, levels) in zip(axes.flat, SEVERITY_LEVELS.items()):
+        for config, (color, marker, label) in SERIES.items():
+            ys = [np.mean([r["ssim"] for r in rows if r["dataset"] == d and r["config"] == config]) for d in levels]
+            ax.plot(range(3), ys, marker=marker, color=color, lw=2, ms=8, mec="white", mew=1.2, label=label)
+        ax.set_xticks(range(3), ["nhẹ", "vừa", "nặng"])
+        ax.set_title(name, fontsize=10)
+        ax.grid(axis="y", color="#e6e6e6", lw=.8)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    axes[0, 0].set_ylabel("SSIM")
+    axes[1, 0].set_ylabel("SSIM")
+    axes[0, 0].legend(frameon=False, fontsize=8)
+    fig.suptitle("SSIM theo mức độ suy giảm (tập test, mỗi điểm 87 ảnh)", fontsize=12)
+    save(fig, "v2_theo_muc_do.png", V2_FIG)
+
+
+def _zoom_box(target, size=(150, 110)):
+    """Ô phóng to: vùng size có mật độ biên Canny của GT lớn nhất (chọn tự động, giống nhau cho mọi cột)."""
+    import cv2
+    edges = cv2.Canny(cv2.cvtColor(target, cv2.COLOR_RGB2GRAY), 50, 150).astype(np.float32)
+    density = cv2.boxFilter(edges, -1, size, normalize=True, borderType=cv2.BORDER_CONSTANT)
+    h, w = size[1] // 2, size[0] // 2
+    density[:h], density[-h:], density[:, :w], density[:, -w:] = 0, 0, 0, 0
+    y, x = np.unravel_index(np.argmax(density), density.shape)
+    return x - w, y - h, size[0], size[1]
+
+
+def _render_job(job):
+    """Chạy lại một chế độ của phiên bản mã đang nạp (v1 nếu worker đổi code_root) cho ảnh được chọn."""
+    import importlib
+    key, mode, source = job
+    from scripts.report_experiments import FIXED
+    result = importlib.import_module("src.pipeline").DocRestorer(mode, max_size=None, modules=FIXED).restore(read_rgb(source))
+    plan = result["metadata"].get("auto")
+    note = ""
+    if plan:
+        sharpen = plan["sharpen"]
+        note = f"khử nhiễu: {plan['denoise'] or 'không'} · mờ: {plan['blur'] or 'không'}" + (
+            f" → Wiener {sharpen['psf']}" if sharpen and sharpen["method"] == "wiener" else
+            " → unsharp" if sharpen else " → không làm nét")
+    return [(key, result["image"], note)]
+
+
+def fig_v2_cases():
+    """Mỗi kịch bản: 3 ảnh tốt nhất / trung vị / tệ nhất theo ΔSSIM của Auto v2 so với ảnh vào (chọn tự động).
+
+    Cột: ảnh vào, phương pháp đối chứng, Classical v2, Auto v1, Auto v2, GT; hàng dưới mỗi ca là vùng phóng to.
+    Ghi kèm SSIM / PSNR* (lấy từ runs_*.csv) và quyết định của bộ chẩn đoán; tóm tắt ở truc_quan.md.
+    """
+    import cv2
+    from scripts.report_experiments import BASELINES, WATER_FILLING, TEST, pool_map
+    cv2.setNumThreads(1)  # tiến trình cha dùng thread pool của OpenCV rồi fork worker sẽ bị kẹt khóa
+    rows = _runs()
+    if not rows:
+        return
+    V2_FIG.mkdir(parents=True, exist_ok=True)
+    score = {(r["dataset"], r["image"], r["config"]): r for r in rows}
+    notes = ["# So sánh trực quan theo kịch bản (chọn tự động theo ΔSSIM của Auto v2 so với ảnh vào)", "",
+             "Mỗi hình: 3 ca tốt nhất / trung vị / tệ nhất. Ghi chú: quyết định của bộ chẩn đoán Auto v1 → v2.", ""]
+    for dataset, title in CASES.items():
+        images = sorted({r["image"] for r in rows if r["dataset"] == dataset})
+        delta = {i: score[(dataset, i, "auto v2")]["ssim"] - score[(dataset, i, "input")]["ssim"] for i in images}
+        order = sorted(images, key=delta.get)
+        picks = {"tốt nhất": order[-1], "trung vị": order[len(order) // 2], "tệ nhất": order[0]}
+        baseline = "Water-Filling (tác giả)" if dataset == "shadow_jung" else "NLM (OpenCV h=10)"
+        jobs = [((case, mode), mode, TEST / dataset / "input" / name) for case, name in picks.items()
+                for mode in ("classical", "auto")]
+        current = {k: (im, note) for row in pool_map(_render_job, jobs) for k, im, note in [row]}
+        old = {k: (im, note) for row in pool_map(_render_job, [j for j in jobs if j[1] == "auto"], "outputs/v1_code")
+               for k, im, note in [row]}
+        columns = ["input", baseline, "classical v2", "auto v1", "auto v2", "GT"]
+        fig, axes = plt.subplots(6, 6, figsize=(19, 17), gridspec_kw={"height_ratios": [3, 2] * 3})
+        notes += [f"## {title} (`{dataset}`)", "", f"Hình: [v2_ca_{dataset}.png](v2_ca_{dataset}.png)", ""]
+        for row, (case, name) in enumerate(picks.items()):
+            source, target = TEST / dataset / "input" / name, TEST / dataset / "target" / name
+            image, gt = read_rgb(source), read_rgb(target)
+            if baseline.startswith("Water"):
+                base_image = read_rgb(WATER_FILLING / name)
+            else:
+                base_image = BASELINES[baseline](image)
+            panels = {"input": image, baseline: base_image, "classical v2": current[(case, "classical")][0],
+                      "auto v1": old[(case, "auto")][0], "auto v2": current[(case, "auto")][0], "GT": gt}
+            if dataset == "shadow_jung":  # ảnh Jung lưu ngược trong bộ dữ liệu, chỉ xoay khi hiển thị
+                panels = {k: np.rot90(v, 2) for k, v in panels.items()}
+            x, y, w, h = _zoom_box(panels["GT"])
+            for col, config in enumerate(columns):
+                full, zoom = axes[2 * row, col], axes[2 * row + 1, col]
+                full.imshow(panels[config])
+                full.add_patch(plt.Rectangle((x, y), w, h, fill=False, ec="#e24d8b", lw=1.5))
+                zoom.imshow(cv2.resize(panels[config][y:y + h, x:x + w], None, fx=3, fy=3, interpolation=cv2.INTER_NEAREST))
+                entry = score.get((dataset, name, config))
+                metric = f"\nSSIM {entry['ssim']:.3f} · PSNR* {entry['psnr_star']:.2f}" if entry else ""
+                full.set_title(("GT (tham chiếu)" if config == "GT" else config) + metric, fontsize=9)
+                for ax in (full, zoom):
+                    ax.set_xticks([]), ax.set_yticks([])
+            axes[2 * row, 0].set_ylabel(f"{case}\n{name}", fontsize=10)
+            v1_note, v2_note = old[(case, "auto")][1], current[(case, "auto")][1]
+            axes[2 * row + 1, 4].set_xlabel(v2_note, fontsize=8)
+            axes[2 * row + 1, 3].set_xlabel(v1_note, fontsize=8)
+            notes.append(f"- **{case}** `{name}`: ΔSSIM Auto v2 = {delta[name]:+.3f}; SSIM ảnh vào "
+                         f"{score[(dataset, name, 'input')]['ssim']:.3f}, Auto v1 {score[(dataset, name, 'auto v1')]['ssim']:.3f}, "
+                         f"Auto v2 {score[(dataset, name, 'auto v2')]['ssim']:.3f}. Chẩn đoán v1: {v1_note}; v2: {v2_note}.")
+        notes.append("")
+        fig.suptitle(f"{title}: ca tốt nhất / trung vị / tệ nhất theo ΔSSIM của Auto v2 (ô hồng = vùng phóng to ×3)",
+                     fontsize=13)
+        fig.tight_layout(rect=(0, 0, 1, .97))
+        fig.savefig(V2_FIG / f"v2_ca_{dataset}.png", dpi=110)
+        plt.close(fig)
+        print(V2_FIG / f"v2_ca_{dataset}.png")
+    (V2_FIG / "truc_quan.md").write_text("\n".join(notes) + "\n", encoding="utf-8")
+
+
 
 def main():
     FIG.mkdir(parents=True, exist_ok=True)
@@ -289,6 +459,10 @@ def main():
     fig_ablation_sensitivity()
     fig_timing()
     fig_failures()
+    V2_FIG.mkdir(parents=True, exist_ok=True)
+    fig_v2_summary()
+    fig_v2_severity()
+    fig_v2_cases()
 
 
 if __name__ == "__main__":

@@ -9,6 +9,9 @@ Ngoại lệ được ghi rõ: DocUNet được dùng để *mô tả* đặc tr
 |---|---|---:|---|---|---|
 | Phân tích + dò tham số | OSR (`data/tune/shadow_osr`) | 237 cặp | căn pixel | Ảnh bóng thật / GT không bóng | Ch.2 (thống kê), dò tham số khử bóng (`tune_shadow.py`), dò ngưỡng Auto (`tune_auto.py`), khảo sát độ nhạy (5.6) |
 | Phân tích + dò tham số | OSR GT + suy giảm tổng hợp | 237 × 8 loại | căn pixel | Đúng các hàm của `make_test_sets.py` áp lên GT OSR | Ch.2.4–2.5, ngưỡng chẩn đoán, độ nhạy Wiener/bilateral |
+| Dò tham số v2 | `data/tune/osr_synth`: OSR GT + 6 loại × 3 mức + bóng + kết hợp | 237 × 21 tập | căn pixel | `make_test_sets.py --root data/tune/osr_synth --seed 1` | Ngưỡng Auto v2, bilateral thích nghi, K Wiener, bỏ làm nét nhẹ ([v2/cai_tien_v2.md](v2/cai_tien_v2.md)) |
+| Dò thiết kế hình học v2 | DocUNet tài liệu 1–32 | 64 ảnh | scan phẳng | nửa đầu DocUNet | Chọn cách gọi UVDoc; nửa 33–65 giữ lại để kiểm chứng |
+| Test (tổng hợp, theo mức độ) | `data/test/<loại>_light`, `<loại>_heavy` | 87 × 12 | căn pixel | nhiễu σ 5/30; muối tiêu 1/5 %; JPEG Q 50/10; Gaussian σ 1/2,5; chuyển động 5/15 px; mất nét r 2/5 (mức vừa = tập gốc); seed 0 | Bảng theo mức độ (v2) |
 | Test (tổng hợp, 1 suy giảm) | Jung GT + suy giảm (`data/test/<loại>`) | 87 × 7 | căn pixel | gaussian_noise σ=15; salt_pepper 2 %; jpeg Q=30; gaussian_blur σ=1,5; motion_blur 9 px góc ngẫu nhiên; defocus_blur r=3; shadow_synthetic; seed 0 | 5.3, 5.4 |
 | Test (tổng hợp, kết hợp) | `data/test/combined` | 87 | căn pixel | bóng (`add_shadow`) → 1 loại mờ ngẫu nhiên (34 Gaussian, 27 chuyển động, 26 mất nét) → nhiễu σ=10; seed 0 | 5.4, 5.6 (ablation) |
 | Test (tổng hợp, cong) | `data/test/warp` | 87 | bmap | `add_warp` strength 0,07 | 5.1 (warp sweep), hình ch.2/3 |
@@ -80,9 +83,9 @@ dữ liệu; chỉ xoay 180° khi vẽ hình minh họa.
 | Khử bóng frequency | L = 1 mức tháp; nhân 8 %; giãn nở 3×3; màu giấy đích P80 (dò trên OSR) | `shadow_removal.py` |
 | Homomorphic | D₀ = 0,025, P90 (mặc định); D₀ = 0,005, P99 (dò trên OSR) | `shadow_removal.py`, `configs/shadow_benchmark.yaml` |
 | Làm trắng giấy | ảnh 640 px; đóng elip 2,6 % cạnh ngắn + Gaussian; sàn nền 40 % màu giấy; ánh xạ 1 − (0,963 − I/B)·1,45 | `scan.py` |
-| Khử nhiễu | bilateral d=5, σ_color=25, σ_space=3; trung vị 3×3 | `denoise.py` |
-| Làm nét | unsharp a=0,6 (classical), a=0,28 (scan/auto), σ=1,1 | `pipeline.py`, `deblur.py` |
-| Wiener (Auto) | PSF chuyển động (L, θ từ cepstrum) K=0,01; đĩa r=(đáy+1)/2 K=0,01; Gaussian σ=1,5 K=0,02 | `diagnose.py` |
-| Ngưỡng Auto | σ nhiễu > 6,7; điểm xung > 1,1 %; spot cepstrum > 3,6; độ sắc biên < 0,042; đáy vòng ≥ 5 px | `diagnose.py` (dò trên OSR, `report/tables/auto_thresholds.csv`) |
+| Khử nhiễu | v2: bilateral d=9, σ_color = 2,5·1,45·σ̂ (tối thiểu 5), σ_space=5 (v1: d=5, σ_color=25, σ_space=3); trung vị 3×3 | `denoise.py`, `diagnose.py` |
+| Làm nét | unsharp a=0,6 (classical), a=0,28 (scan); auto v2 không làm nét khi không phát hiện mờ (v1: a=0,28) | `pipeline.py`, `deblur.py` |
+| Wiener (Auto) | PSF chuyển động (L, θ từ cepstrum) K=0,01; đĩa r=(đáy+1)/2 K=0,01; Gaussian σ=1,5 K=0,02 (v2: chỉ khi độ sắc < 0,028); ảnh có nhiễu: K=0,1 | `diagnose.py` |
+| Ngưỡng Auto | v2: σ̂ > 3,3; điểm xung > 0,6 %; spot cepstrum > 3,0 (có nhiễu > 2,9); độ sắc biên < 0,058 (có nhiễu, đo sau NLM: < 0,056); đáy vòng ≥ 5 px và độ sâu vòng > 3,35. v1: σ̂ > 6,7; xung > 1,1 %; spot > 3,6; độ sắc < 0,042 | `diagnose.py` (dò trên `data/tune/osr_synth`, `report/tables/auto_thresholds.csv`) |
 | Tương phản / nhị phân | CLAHE clip 2, lưới 8×8; Sauvola cửa sổ 31, k=0,2 (kiểu xuất: cửa sổ max(35, 4 % cạnh ngắn), k=0,16, ngưỡng ≤ 222) | `binarize.py` |
 | OCR | Tesseract `--psm 6` (mặc định ứng dụng), `--psm 3` khi đánh giá toàn trang | `src/ocr.py`, `report_experiments.py` |

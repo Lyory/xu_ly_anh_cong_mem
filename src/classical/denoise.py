@@ -46,13 +46,13 @@ def wiener_filter(img, size=3):
     return np.clip(mean + gain*(source-mean), 0, 255).astype(np.uint8)
 
 
-def non_local_means_filter(img):
+def non_local_means_filter(img, h=7.):
     """Khử nhiễu Non-Local Means của OpenCV, trung bình các patch giống nhau."""
-    return cv2.fastNlMeansDenoisingColored(img, None, 7, 7, 7, 21)
+    return cv2.fastNlMeansDenoisingColored(img, None, h, h, 7, 21)
 
 
-def denoise(img, method="bilateral", size=3):
-    """Chọn bộ lọc khử nhiễu theo tên phương pháp."""
+def denoise(img, method="bilateral", size=3, **params):
+    """Chọn bộ lọc khử nhiễu theo tên phương pháp; params truyền cho bilateral/NLM (chế độ auto đặt theo σ)."""
     if size < 3 or size % 2 != 1:
         raise ValueError("Filter size must be odd and >= 3")
     if method == "mean":
@@ -62,9 +62,9 @@ def denoise(img, method="bilateral", size=3):
     if method == "median":
         return median_filter(img, size)
     if method == "bilateral":
-        return bilateral_filter(img)
+        return bilateral_filter(img, **params)
     if method == "nlm":
-        return non_local_means_filter(img)
+        return non_local_means_filter(img, **params)
     if method == "wiener":
         return wiener_filter(img, size)
     raise ValueError(f"Unknown denoiser: {method}")

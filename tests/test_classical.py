@@ -126,7 +126,7 @@ def test_pipeline_stages_and_unknown_mode(page):
     stages = list(result['intermediates'])
     assert stages.index('denoise') < stages.index('deblur')
     assert result['image'].shape == page.shape
-    assert 'scores' in result['metadata']
+    assert 'scores' not in result['metadata']  # diagnose() chỉ chạy khi adaptive=True
     with pytest.raises(ValueError, match='Unknown mode'):
         DocRestorer(mode='dl')
 
@@ -164,8 +164,10 @@ def test_auto_plan_detects_noise_impulse_and_blur():
     impulse[mask < .015], impulse[mask > .985] = 0, 255  # muối trên giấy 200 chỉ lệch 55 mức, không được đếm
     assert auto_plan(impulse)['denoise'] == 'median'
     blurred = auto_plan(cv2.GaussianBlur(page, (7, 7), 1.5))
-    assert blurred['blur'] in ('gaussian', 'defocus') and blurred['sharpen']['method'] == 'wiener'
-    assert clean['sharpen']['method'] == 'unsharp'
+    assert blurred['blur'] in ('gaussian', 'defocus')
+    strong = auto_plan(cv2.GaussianBlur(page, (15, 15), 2.5))
+    assert strong['blur'] in ('gaussian', 'defocus') and strong['sharpen']['method'] == 'wiener'
+    assert clean['sharpen'] is None  # v2: không làm nét khi không phát hiện mờ
     from src.classical.frequency import motion_psf
     motion = auto_plan(cv2.filter2D(page, -1, motion_psf(11, 30)))
     assert motion['blur'] == 'motion' and abs(motion['sharpen']['length'] - 11) <= 1.5

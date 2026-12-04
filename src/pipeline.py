@@ -5,12 +5,12 @@ from src.classical.detect_document import detect_document, rectify_document
 from src.classical.dewarp_classic import dewarp_classic
 from src.classical.deskew import deskew
 from src.classical.shadow_removal import remove_shadow
-from src.classical.scan import rectify_paper, whiten_paper
+from src.classical.scan import dewarp_unsegmented, rectify_paper, whiten_paper
 from src.classical.denoise import denoise
 from src.classical.deblur import deblur, disk_psf, gaussian_psf, unsharp_mask
 from src.classical.frequency import motion_psf
 from src.classical.binarize import SCAN_STYLES, clahe, render_scan_style, sauvola_threshold
-from src.diagnose import auto_plan, diagnose, select_modules
+from src.diagnose import _analysis_gray, auto_plan, bilateral_params, diagnose, noise_sigma, select_modules
 from src.utils import validate_rgb
 
 DEFAULT_ORDER = ("perspective", "deskew", "dewarp", "shadow", "denoise", "deblur", "contrast", "binarize")
@@ -96,9 +96,11 @@ class DocRestorer:
             img = load_image(img)
         validate_rgb(img)
         current = preprocess(img, self.max_size, self.white_balance)
-        scores = diagnose(current)
         enabled = self.modules.copy()
+        scores = None
         if self.adaptive:
+            # diagnose() tốn gần nửa thời gian xử lý (dò dòng chữ) nên chỉ chạy khi cần chọn module.
+            scores = diagnose(current)
             selected = select_modules(scores)
             for name in ("shadow", "deblur", "dewarp"):
                 enabled[name] = enabled[name] and selected[name]
@@ -106,9 +108,12 @@ class DocRestorer:
         if self.mode == "auto":
             plan = auto_plan(current)
             enabled["denoise"] = enabled["denoise"] and plan["denoise"] is not None
+            enabled["deblur"] = enabled["deblur"] and plan["sharpen"] is not None
         intermediates = {"input": img.copy(), "preprocess": current.copy()}
-        metadata = {"mode": self.mode, "scores": scores, "enabled": enabled,
+        metadata = {"mode": self.mode, "enabled": enabled,
                     "order": list(self.order), "warnings": [], "timings": {}}
+        if scores is not None:
+            metadata["scores"] = scores
         if plan is not None:
             metadata["auto"] = plan
         scan_like = self.mode in {"scan", "auto"}
@@ -124,7 +129,15 @@ class DocRestorer:
             tick = time.perf_counter()
             if stage == "perspective":
                 if scan_like:
-                    page, geometry = rectify_paper(current, _scan_dewarper(self.device))
+                    if not hasattr(self, "_dewarper"):
+                        # Tạo một lần cho mỗi DocRestorer: v1 tạo lại ở mỗi ảnh nên nạp lại trọng số UVDoc mỗi lần.
+                        self._dewarper = _scan_dewarper(self.device)
+                    dewarper = self._dewarper
+                    page, geometry = rectify_paper(current, dewarper)
+                    if page is None and dewarper is not None:
+                        # Không tách được tờ giấy (thường do ảnh đã cắt sát mép): thử UVDoc trên cả ảnh.
+                        page, fallback = dewarp_unsegmented(current, dewarper)
+                        geometry = {**fallback, "text_dewarper": "uvdoc"} if page is not None else None
                     corners = None if page is not None or self.mode == "scan" else detect_document(current)
                     if page is not None:
                         current = page
@@ -164,7 +177,13 @@ class DocRestorer:
                 else:
                     current = remove_shadow(current, self.shadow_method, **self.shadow_params)
             elif stage == "denoise":
-                current = denoise(current, plan["denoise"] if plan else self.denoise_method)
+                if plan:
+                    current = denoise(current, plan["denoise"], **plan["denoise_params"])
+                elif self.denoise_method == "bilateral":
+                    # σ_color theo mức nhiễu ước lượng: ảnh sạch gần như không bị lọc, ảnh nhiễu nặng được lọc mạnh.
+                    current = denoise(current, "bilateral", **bilateral_params(noise_sigma(_analysis_gray(current))))
+                else:
+                    current = denoise(current, self.denoise_method)
             elif stage == "deblur":
                 psf = None
                 if self.estimate_psf and self.deblur_method != "unsharp":

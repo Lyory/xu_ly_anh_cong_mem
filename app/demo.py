@@ -57,10 +57,13 @@ def describe(metadata):
         elif plan["blur"] == "defocus":
             lines.append(f"- **Độ nét:** phát hiện mờ do lệch tiêu cự (bán kính {spec['radius']:.1f} px) "
                          "→ giải chập Wiener với PSF hình đĩa.")
-        elif plan["blur"] == "gaussian":
+        elif plan["blur"] == "gaussian" and spec:
             lines.append(f"- **Độ nét:** ảnh bị nhòe (độ sắc biên {scores['edge_sharpness']:.3f}) → giải chập Wiener với PSF Gaussian.")
+        elif plan["blur"] == "gaussian":
+            lines.append(f"- **Độ nét:** ảnh hơi nhòe (độ sắc biên {scores['edge_sharpness']:.3f}) → không giải chập "
+                         "vì với mờ nhẹ Wiener gây răng cưa nhiều hơn lợi.")
         else:
-            lines.append(f"- **Độ nét:** ảnh đủ nét (độ sắc biên {scores['edge_sharpness']:.3f}) → chỉ làm nét nhẹ.")
+            lines.append(f"- **Độ nét:** ảnh đủ nét (độ sắc biên {scores['edge_sharpness']:.3f}) → không làm nét.")
     if metadata.get("scan_style"):
         lines.append(f"- **Kiểu ảnh xuất:** {STYLE_NAMES.get(metadata['scan_style'], metadata['scan_style'])}.")
     steps = [f"{STEP_NAMES.get(name, name)} {seconds:.2f} s" for name, seconds in metadata["timings"].items()]

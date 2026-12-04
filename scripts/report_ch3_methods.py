@@ -23,7 +23,7 @@ from src.classical.frequency import motion_psf
 from src.classical.paper_segmentation import segment_central_paper
 from src.classical.scan import rectify_paper
 from src.classical.shadow_removal import estimate_background, remove_shadow
-from src.diagnose import AUTO_THRESHOLDS, DEFOCUS_MIN_CEPSTRUM
+from src.diagnose import AUTO_THRESHOLDS, DEFOCUS_MIN_CEPSTRUM, GAUSSIAN_DECONV_SHARPNESS
 from src.utils import image_files, read_rgb
 
 FIG = Path("report/figures/ch3")
@@ -74,31 +74,38 @@ digraph A {
   edge [fontname="DejaVu Sans", fontsize=9];
   s [label="Ảnh vào → tiền xử lý → ảnh phân tích (cạnh dài ≤ 1000 px, xám)", shape=box, style="rounded,filled", fillcolor="#dde7f5"];
   p1 [label="Tách được tờ giấy?\n(phủ 23–98 % ảnh, chứa tâm)", shape=diamond, fillcolor="#fff2cc"];
-  g1 [label="Lưới 4 mép + đường kẻ\n+ UVDoc có điều kiện", shape=box];
+  g1 [label="Lưới 4 mép + đường kẻ\n+ UVDoc trên khung bao giấy\n(nhận khi dòng chữ thẳng hơn)", shape=box];
+  p0 [label="UVDoc trên cả ảnh:\ndòng chữ thẳng hơn?", shape=diamond, fillcolor="#fff2cc"];
+  g0 [label="Nhận ảnh UVDoc", shape=box];
   p2 [label="Có tứ giác Canny\nbên ngoài tối hơn bên trong?", shape=diamond, fillcolor="#fff2cc"];
   g2 [label="Homography + chỉnh nghiêng Hough", shape=box];
   g3 [label="Không cắt trang,\nchỉ chỉnh nghiêng Hough", shape=box];
   n1 [label="% điểm xung > IMPULSE?", shape=diamond, fillcolor="#fff2cc"];
   n2 [label="σ nhiễu > SIGMA?", shape=diamond, fillcolor="#fff2cc"];
-  med [label="Lọc trung vị 3×3", shape=box]; bil [label="Lọc song phương", shape=box]; non [label="Không khử nhiễu", shape=box];
-  b1 [label="Chấm âm cepstrum\nspot > SPOT?", shape=diamond, fillcolor="#fff2cc"];
-  b2 [label="Độ sắc biên < SHARP?", shape=diamond, fillcolor="#fff2cc"];
-  b3 [label="Vòng âm cepstrum\nđáy ≥ RING px?", shape=diamond, fillcolor="#fff2cc"];
-  wm [label="Wiener, PSF vệt thẳng\ndài L, hướng θ (K = 0,01)", shape=box];
-  wd [label="Wiener, PSF đĩa\nr = (đáy + 1)/2 (K = 0,01)", shape=box];
-  wg [label="Wiener, PSF Gaussian\nσ = 1,5 (K = 0,02)", shape=box];
-  us [label="Unsharp nhẹ a = 0,28", shape=box];
+  med [label="Lọc trung vị 3×3", shape=box]; bil [label="Lọc song phương d = 9\nσ_color = 2,5 · 1,45 · σ ước lượng", shape=box]; non [label="Không khử nhiễu", shape=box];
+  m [label="Đo độ mờ trên ảnh đã khử nhiễu\n(NLM h = 1,2 · 1,45 · σ ước lượng, khi có nhiễu Gaussian)", shape=box, fillcolor="#e2f0d9"];
+  b1 [label="Chấm âm cepstrum\nspot > SPOT (có nhiễu: SPOTN)?", shape=diamond, fillcolor="#fff2cc"];
+  b2 [label="Độ sắc biên < SHARP\n(có nhiễu: SHARPN)?", shape=diamond, fillcolor="#fff2cc"];
+  b3 [label="Vòng âm cepstrum\nđáy ≥ RING px và độ sâu > DEPTH?", shape=diamond, fillcolor="#fff2cc"];
+  b4 [label="Độ sắc < GATE\nhoặc có nhiễu?", shape=diamond, fillcolor="#fff2cc"];
+  wm [label="Wiener, PSF vệt thẳng\ndài L, hướng θ (K = 0,01; có nhiễu 0,1)", shape=box];
+  wd [label="Wiener, PSF đĩa\nr = (đáy + 1)/2 (K = 0,01; có nhiễu 0,1)", shape=box];
+  wg [label="Wiener, PSF Gaussian\nσ = 1,5 (K = 0,02; có nhiễu 0,1)", shape=box];
+  us [label="Không làm nét", shape=box];
+  ng [label="Không giải chập (mờ nhẹ)", shape=box];
   w [label="Làm trắng giấy (whiten_paper) → kiểu xuất", shape=box, style="rounded,filled", fillcolor="#dde7f5"];
-  s -> p1; p1 -> g1 [label="có"]; p1 -> p2 [label="không"];
+  s -> p1; p1 -> g1 [label="có"]; p1 -> p0 [label="không"];
+  p0 -> g0 [label="có"]; p0 -> p2 [label="không"]; g0 -> n1;
   p2 -> g2 [label="có"]; p2 -> g3 [label="không"];
   g1 -> n1; g2 -> n1; g3 -> n1;
   n1 -> med [label="có"]; n1 -> n2 [label="không"];
   n2 -> bil [label="có"]; n2 -> non [label="không"];
-  med -> b1; bil -> b1; non -> b1;
+  med -> m; bil -> m; non -> m; m -> b1;
   b1 -> wm [label="có"]; b1 -> b2 [label="không"];
   b2 -> b3 [label="có"]; b2 -> us [label="không"];
-  b3 -> wd [label="có"]; b3 -> wg [label="không"];
-  wm -> w; wd -> w; wg -> w; us -> w;
+  b3 -> wd [label="có"]; b3 -> b4 [label="không"];
+  b4 -> wg [label="có"]; b4 -> ng [label="không"];
+  wm -> w; wd -> w; wg -> w; us -> w; ng -> w;
 }
 """
 
@@ -329,9 +336,13 @@ def fig_binarize_ocr():
 def main():
     FIG.mkdir(parents=True, exist_ok=True)
     graphviz(BLOCK, "3_1_so_do_khoi.png")
-    auto = AUTO.replace("IMPULSE", f"{AUTO_THRESHOLDS['impulse_percent']} %").replace(
-        "SIGMA", str(AUTO_THRESHOLDS["noise_sigma"])).replace("SPOT", str(AUTO_THRESHOLDS["motion_spot"])).replace(
-        "SHARP", str(AUTO_THRESHOLDS["edge_sharpness"])).replace("RING", str(DEFOCUS_MIN_CEPSTRUM))
+    values = {"IMPULSE": f"{AUTO_THRESHOLDS['impulse_percent']} %", "SIGMA": AUTO_THRESHOLDS["noise_sigma"],
+              "SPOTN": AUTO_THRESHOLDS["motion_spot_noisy"], "SPOT": AUTO_THRESHOLDS["motion_spot"],
+              "SHARPN": AUTO_THRESHOLDS["edge_sharpness_noisy"], "SHARP": AUTO_THRESHOLDS["edge_sharpness"],
+              "RING": DEFOCUS_MIN_CEPSTRUM, "DEPTH": AUTO_THRESHOLDS["ring_depth"], "GATE": GAUSSIAN_DECONV_SHARPNESS}
+    auto = AUTO
+    for key, value in values.items():  # khóa dài (SPOTN, SHARPN) thay trước khóa ngắn
+        auto = auto.replace(key, str(value))
     graphviz(auto, "3_7_luu_do_auto.png")
     fig_segmentation()
     fig_deskew()

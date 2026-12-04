@@ -58,6 +58,24 @@ BLURS = {"motion_blur": SETS["motion_blur"][1], "defocus_blur": SETS["defocus_bl
          "gaussian_blur": SETS["gaussian_blur"][1]}
 
 
+# Mức nhẹ (_light) và nặng (_heavy) cho bảng theo mức độ; mức vừa là các tập trong SETS.
+SEVERITY = {
+    "gaussian_noise": {"light": ({"sigma": 5}, lambda im, rng: to_uint8(im + rng.normal(0, 5, im.shape))),
+                       "heavy": ({"sigma": 30}, lambda im, rng: to_uint8(im + rng.normal(0, 30, im.shape)))},
+    "salt_pepper": {"light": ({"amount": .01}, lambda im, rng: salt_pepper(im, rng, .01)),
+                    "heavy": ({"amount": .05}, lambda im, rng: salt_pepper(im, rng, .05))},
+    "jpeg": {"light": ({"quality": 50}, lambda im, rng: jpeg(im, 50)),
+             "heavy": ({"quality": 10}, lambda im, rng: jpeg(im, 10))},
+    "gaussian_blur": {"light": ({"sigma": 1, "size": 7}, lambda im, rng: to_uint8(gaussian_filter(im, 1, 7))),
+                      "heavy": ({"sigma": 2.5, "size": 15}, lambda im, rng: to_uint8(gaussian_filter(im, 2.5, 15)))},
+    "motion_blur": {"light": ({"length": 5, "angle": "uniform(0,180)"}, lambda im, rng: motion(im, rng, 5)),
+                    "heavy": ({"length": 15, "angle": "uniform(0,180)"}, lambda im, rng: motion(im, rng, 15))},
+    "defocus_blur": {"light": ({"radius": 2}, lambda im, rng: to_uint8(convolve2d(im, disk(2)))),
+                     "heavy": ({"radius": 5}, lambda im, rng: to_uint8(convolve2d(im, disk(5))))},
+}
+SEVERITY_SETS = {f"{name}_{level}": spec for name, levels in SEVERITY.items() for level, spec in levels.items()}
+
+
 def combined(img, rng):
     """Bóng + một loại mờ ngẫu nhiên + nhiễu Gaussian σ = 10; trả ảnh và tên loại mờ đã dùng."""
     kind = str(rng.choice(list(BLURS)))
@@ -76,7 +94,7 @@ def main():
         # input ghi PNG cùng tên với GT; GT dạng JPG sẽ lệch tên và thêm nén.
         parser.error(f"{clean} must contain PNG images only")
     for name, (params, degrade) in [*SETS.items(), ("warp", ({"strength": .07}, None)),
-                                    ("combined", (COMBINED_PARAMS, None))]:
+                                    ("combined", (COMBINED_PARAMS, None)), *SEVERITY_SETS.items()]:
         folder = args.root / name
         if folder.exists():
             print(f"skip {name}: already exists")

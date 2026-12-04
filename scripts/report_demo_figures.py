@@ -71,11 +71,11 @@ def describe_auto(meta):
     if plan["denoise"]:
         parts.append(f"nhiễu σ≈{plan['scores']['noise_sigma']:.0f} → {plan['denoise']}")
     sharpen = plan["sharpen"]
-    if sharpen["method"] == "wiener":
+    if sharpen and sharpen["method"] == "wiener":
         detail = {"motion": f"L={sharpen.get('length', 0):.0f}px θ={sharpen.get('angle', 0):.0f}°",
                   "disk": f"r={sharpen.get('radius', 0):.1f}", "gaussian": "σ=1.5"}[sharpen["psf"]]
         parts.append(f"mờ {plan['blur']} ({detail}) → Wiener")
-    return "Tự phát hiện: " + "; ".join(parts or ["ảnh tốt, chỉ làm nét nhẹ"])
+    return "Tự phát hiện: " + "; ".join(parts or ["ảnh tốt, không cần khử nhiễu hay làm nét"])
 
 
 def stage_label(stage, mode, meta):
@@ -90,7 +90,7 @@ def stage_label(stage, mode, meta):
     if stage == "denoise":
         return f"Khử nhiễu ({plan['denoise'] if plan else 'bilateral'})"
     if stage == "deblur":
-        if plan and plan["sharpen"]["method"] == "wiener":
+        if plan and plan["sharpen"] and plan["sharpen"]["method"] == "wiener":
             return f"Giải chập Wiener (PSF {plan['sharpen']['psf']})"
         return "Unsharp mask (a=0,6)" if mode == "classical" else "Unsharp mask nhẹ (a=0,28)"
     if stage == "shadow":

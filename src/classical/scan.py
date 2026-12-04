@@ -67,6 +67,41 @@ def _predict_uvdoc(image, mask, dewarper):
     return np.rint(255 - (255 - predicted)*alpha).astype(np.uint8)
 
 
+def _predict_uvdoc_text(image, mask, dewarper, margin=.05):
+    """UVDoc cho trang chữ: cắt khung bao tờ giấy chừa lề 5 % là nền thật, không đệm viền xám và không làm mờ mép.
+
+    Viền xám nhân tạo và mặt nạ làm mờ của _predict_uvdoc (dành cho biểu mẫu) làm UVDoc nhận sai mép trang; dò trên
+    DocUNet tài liệu 1–32: LD 15,9 → 10,9 (cả ảnh: 10,8; v2 chọn khung bao vì an toàn hơn khi giấy nằm trên nền rộng).
+    """
+    x, y, width, height = cv2.boundingRect(mask)
+    scale_x, scale_y = image.shape[1]/mask.shape[1], image.shape[0]/mask.shape[0]
+    x0, y0 = max(0, round((x - margin*width)*scale_x)), max(0, round((y - margin*height)*scale_y))
+    x1 = min(image.shape[1], round((x + width + margin*width)*scale_x))
+    y1 = min(image.shape[0], round((y + height + margin*height)*scale_y))
+    return dewarper(image[y0:y1, x0:x1])[0]
+
+
+def _uvdoc_accepted(before, candidate):
+    """Nhận UVDoc khi độ cong dòng chữ giảm còn ≤ 80 % và giữ ≥ 80 % lượng mực; trả (nhận?, độ đo sau)."""
+    after = text_line_curvature(candidate)
+    return (after["curvature_px"] <= CURVATURE_GAIN * before["curvature_px"] and
+            after["ink_fraction"] >= INK_RETENTION * before["ink_fraction"]), after
+
+
+def dewarp_unsegmented(image, dewarper):
+    """Dự phòng khi không tách được tờ giấy (ảnh đã cắt sát mép): UVDoc trên cả ảnh, kiểm tra như trang chữ.
+
+    Trả (ảnh, thông số) nếu UVDoc được nhận, ngược lại (None, thông số). Dò trên DocUNet tài liệu 1–32: LD 10,9 → 9,7.
+    """
+    before = text_line_curvature(image)
+    if before["text_pairs"] < MIN_TEXT_PAIRS:
+        return None, {"text_curvature": {"before": before, "accepted": False}}
+    candidate = dewarper(image)[0]
+    accepted, after = _uvdoc_accepted(before, candidate)
+    info = {"method": "uvdoc_unsegmented", "text_curvature": {"before": before, "after": after, "accepted": accepted}}
+    return (candidate if accepted else None), info
+
+
 def _restore_aspect(page, predicted, out_width, out_height):
     """Khôi phục tỉ lệ từ bốn mép giấy sau khi UVDoc nắn trong hình chữ nhật bao."""
     width_ratio = (out_width / out_height) / (predicted.shape[1] / predicted.shape[0])
@@ -162,12 +197,9 @@ def rectify_paper(image, dewarper=None):
         # Trang không có đường kẻ: dùng độ thẳng của dòng chữ làm tiêu chí kiểm tra UVDoc.
         before = text_line_curvature(page)
         if before["text_pairs"] >= MIN_TEXT_PAIRS:
-            if predicted is None:
-                predicted = _predict_uvdoc(image, mask, dewarper)
+            predicted = _predict_uvdoc_text(image, mask, dewarper)
             candidate = _restore_aspect(predicted, predicted, out_width, out_height)
-            after = text_line_curvature(candidate)
-            accepted = (after["curvature_px"] <= CURVATURE_GAIN * before["curvature_px"] and
-                        after["ink_fraction"] >= INK_RETENTION * before["ink_fraction"])
+            accepted, after = _uvdoc_accepted(before, candidate)
             geometry["text_curvature"] = {"before": before, "after": after, "accepted": accepted}
             if accepted:
                 page = candidate

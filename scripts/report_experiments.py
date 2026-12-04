@@ -11,6 +11,9 @@ vào report/tables/ch5/. Hình vẽ từ các CSV này: scripts/report_ch5_figur
     python -m scripts.report_experiments ocr          # CER/WER trên DocUNet (cần docunet-run trước)
     python -m scripts.report_experiments curvature    # độ cong dòng chữ trước/sau nắn (cần docunet-run trước)
     python -m scripts.report_experiments shadow-features  # độ đều chiếu sáng trước/sau khử bóng (Jung, RDD)
+    python -m scripts.report_experiments compare-run --label v1 --code-root outputs/v1_code  # v1 trên mọi tập test
+    python -m scripts.report_experiments compare-run --label v2   # v2 + phương pháp đối chứng trên mọi tập test
+    python -m scripts.report_experiments compare-tables  # bảng tổng thể, theo mức độ, trước/sau, tỉ lệ cải thiện
 
 Quy ước: các tập có GT tắt phối cảnh và chỉnh nghiêng (như scripts/evaluate.py) để giữ tọa độ pixel.
 PSNR* = PSNR sau khi bù độ sáng toàn cục (scripts/tune_shadow.gain_compensate) vì GT Jung có giấy xám còn
@@ -18,14 +21,16 @@ chế độ quét/Tự động làm trắng giấy. Không dò tham số trên d
 """
 import argparse
 import csv
+import importlib
 import json
 import os
+import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 import cv2
 import numpy as np
-from scripts.make_test_sets import SETS
+from scripts.make_test_sets import SETS, SEVERITY, SEVERITY_SETS
 from scripts.tune_shadow import gain_compensate
 from src.classical.deblur import deblur, disk_psf, gaussian_psf, unsharp_mask
 from src.classical.denoise import bilateral_filter, denoise
@@ -45,13 +50,18 @@ PAIRED_SETS = ["gaussian_noise", "salt_pepper", "jpeg", "gaussian_blur", "motion
 FIXED = {"perspective": False, "deskew": False}
 
 
-def _init_worker():
+def _init_worker(code_root=None):
+    """code_root: thư mục mã nguồn khác (vd. worktree của tag v1) để chạy phiên bản cũ trong cùng điều kiện."""
     cv2.setNumThreads(1)
     os.environ["OMP_THREAD_LIMIT"] = "1"
+    if code_root:
+        sys.path.insert(0, str(Path(code_root).resolve()))
+        for name in [m for m in sys.modules if m == "src" or m.startswith("src.")]:
+            del sys.modules[name]
 
 
-def pool_map(function, jobs):
-    with ProcessPoolExecutor(initializer=_init_worker) as pool:
+def pool_map(function, jobs, code_root=None):
+    with ProcessPoolExecutor(initializer=_init_worker, initargs=(code_root,)) as pool:
         return [row for rows in pool.map(function, jobs, chunksize=2) for row in rows]
 
 
@@ -257,7 +267,7 @@ def _deblur_job(job):
         "Wiener PSF đĩa r=3": lambda: deblur(image, "wiener", psf=disk_psf(3), balance=.01),
         "Wiener PSF chuyển động (cepstrum)": lambda: deblur(image, "wiener", psf=motion, balance=.01),
         "Richardson–Lucy PSF chuyển động": lambda: deblur(image, "richardson_lucy", psf=motion),
-        "Auto (chọn theo chẩn đoán)": lambda: _apply_sharpen(image, plan["sharpen"]),
+        "Auto (chọn theo chẩn đoán)": lambda: image if plan["sharpen"] is None else _apply_sharpen(image, plan["sharpen"]),
     }
     rows = []
     for name, method in methods.items():
@@ -286,23 +296,30 @@ def run_deblur(_):
 # ------------------------------------------------------------ diagnosis ----
 def _diagnosis_job(job):
     dataset, path, truth_noise, truth_blur = job
-    plan = auto_plan(read_rgb(path))
+    plan = importlib.import_module("src.diagnose").auto_plan(read_rgb(path))
     return [{"dataset": dataset, "image": path.name, "truth_noise": truth_noise, "truth_blur": truth_blur,
              "decided_denoise": plan["denoise"] or "none", "decided_blur": plan["blur"] or "none", **plan["scores"]}]
 
 
-def run_diagnosis(_):
+def run_diagnosis(args):
     noise = {"gaussian_noise": "gaussian", "salt_pepper": "salt_pepper"}
     blur = {"motion_blur": "motion", "defocus_blur": "defocus", "gaussian_blur": "gaussian"}
     jobs = [("clean", p, "none", "none") for p in image_files(TEST / "clean")]
-    for name in [*SETS, "shadow_jung", "shadow_rdd"]:
-        jobs += [(name, s, noise.get(name, "none"), blur.get(name, "none")) for s, _ in paired_files(name)]
+    for name in [*SETS, *SEVERITY_SETS, "shadow_jung", "shadow_rdd"]:
+        base = name.removesuffix("_light").removesuffix("_heavy")
+        jobs += [(name, s, noise.get(base, "none"), blur.get(base, "none")) for s, _ in paired_files(name)]
     kinds = json.loads((TEST / "combined" / "manifest.json").read_text())["blur_kind"]
     jobs += [("combined", s, "gaussian", blur[kinds[s.name]]) for s, _ in paired_files("combined")]
-    rows = pool_map(_diagnosis_job, jobs)
-    write_csv(TABLES / "diagnosis.csv", rows)
-    lines = ["# Ma trận quyết định của bộ chẩn đoán Auto trên data/test", "",
-             f"Ngưỡng dùng (dò trên tune OSR): {AUTO_THRESHOLDS}. Hàng = tập (loại suy giảm thật), cột = quyết định.",
+    rows = pool_map(_diagnosis_job, jobs, args.code_root)
+    # --code-root (vd. v1): ghi vào report/tables/v2/diagnosis_<label>.*, không đè bảng chương 5.
+    folder, stem = (V2_TABLES, f"diagnosis_{args.label}") if args.code_root else (TABLES, "diagnosis")
+    write_csv(folder / f"{stem}.csv", rows)
+    thresholds = AUTO_THRESHOLDS
+    if args.code_root:
+        _init_worker(args.code_root)
+        thresholds = importlib.import_module("src.diagnose").AUTO_THRESHOLDS
+    lines = [f"# Ma trận quyết định của bộ chẩn đoán Auto ({args.label if args.code_root else 'hiện tại'}) trên data/test", "",
+             f"Ngưỡng dùng (dò trên tune OSR): {thresholds}. Hàng = tập (loại suy giảm thật), cột = quyết định.",
              ""]
     for decided, values in [("decided_denoise", ["none", "bilateral", "median"]),
                             ("decided_blur", ["none", "motion", "defocus", "gaussian"])]:
@@ -321,8 +338,8 @@ def run_diagnosis(_):
               f"trên {len(rows)} ảnh.",
               f"- Phát hiện có/không mờ đúng: {100 * np.mean(blur_detect):.1f} %; nhận đúng loại mờ trên ảnh mờ: "
               f"{100 * np.mean(blur_type):.1f} % ({len(blur_type)} ảnh)."]
-    (TABLES / "diagnosis.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(TABLES / "diagnosis.md")
+    (folder / f"{stem}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(folder / f"{stem}.md")
 
 
 # ---------------------------------------------------------- sensitivity ----
@@ -358,14 +375,15 @@ def run_sensitivity(args):
                           ["psnr", "edge_f1"])
     write_csv(TABLES / "sensitivity_wiener.csv", wiener)
     write_csv(TABLES / "sensitivity_bilateral.csv", bilateral)
-    # Đường cong độ chính xác theo ngưỡng của 4 đặc trưng chẩn đoán, trên tập tune (như scripts/tune_auto.py).
-    from scripts.tune_auto import TASKS, _tune_job, balanced_accuracy
+    # Đường cong độ chính xác theo ngưỡng của các đặc trưng chẩn đoán, trên tập tune (như scripts/tune_auto.py).
+    from scripts.tune_auto import TASKS, TUNE as AUTO_TUNE, balanced_accuracy, features, jobs_for
     with ProcessPoolExecutor(initializer=_init_worker) as pool:
-        tune_rows = [r for result in pool.map(_tune_job, image_files(TUNE)) for r in result]
+        tune_rows = list(pool.map(features, jobs_for(AUTO_TUNE), chunksize=8))
     write_csv(TABLES / "diagnosis_features_tune.csv", tune_rows)
     curves = []
     for metric in TASKS:
-        values = np.array([r[metric] for r in tune_rows])
+        feature, population = TASKS[metric][:2]
+        values = np.array([r[feature] for r in tune_rows if population(r)])
         for threshold in np.quantile(values, np.linspace(.01, .99, 99)):
             curves.append({"metric": metric, "threshold": float(threshold),
                            "balanced_accuracy": balanced_accuracy(tune_rows, metric, threshold)})
@@ -430,7 +448,10 @@ def run_docunet(args):
 
 
 # ------------------------------------------------------------------ ocr ----
-OCR_SOURCES = {"input": None, "classical": DOCUNET_OUT / "classical", "scan": DOCUNET_OUT / "scan",
+# classical/scan/auto = mã hiện tại (v2); "* v1" = output của tag v1-truoc-cai-tien (outputs/report/docunet_v1).
+DOCUNET_V1 = Path("outputs/report/docunet_v1")
+OCR_SOURCES = {"input": None, "classical v1": DOCUNET_V1 / "classical", "scan v1": DOCUNET_V1 / "scan",
+               "auto v1": DOCUNET_V1 / "auto", "classical": DOCUNET_OUT / "classical", "scan": DOCUNET_OUT / "scan",
                "auto": DOCUNET_OUT / "auto", "uvdoc (chỉ UVDoc)": Path("outputs/docunet/uvdoc")}
 
 
@@ -538,9 +559,218 @@ def run_shadow_features(_):
                    "của nền. Giá trị nhỏ ⇒ chiếu sáng đều. Homomorphic dùng tham số dò trên OSR (cutoff 0,005, P99, như configs/shadow_benchmark.yaml).")
 
 
+# ----------------------------------------------------- v1 vs v2, baseline ----
+V2_TABLES = Path("report/tables/v2")
+SEVERITY_LEVELS = {name: [f"{name}_light", name, f"{name}_heavy"] for name in SEVERITY}
+COMPARE_SETS = [*PAIRED_SETS, *SEVERITY_SETS]
+WATER_FILLING = Path("data/public/jung/PSNR/PSNR_WATER/K_0.85_KS_5")
+
+
+def _nlm(image):
+    return cv2.fastNlMeansDenoisingColored(image, None, 10, 10, 7, 21)
+
+
+# Phương pháp có sẵn chạy trong cùng điều kiện (cùng ảnh vào, cùng chỉ số). Water-Filling: output của tác giả, chỉ có trên Jung.
+BASELINES = {"NLM (OpenCV h=10)": _nlm, "Trung vị 3×3": lambda im: cv2.medianBlur(im, 3),
+             "Unsharp (a=0,6)": lambda im: unsharp_mask(im, .6),
+             "Pipeline đơn giản (NLM + unsharp)": lambda im: unsharp_mask(_nlm(im), .6)}
+
+
+def _compare_job(job):
+    """Một ảnh: các chế độ của phiên bản mã đang nạp (v1 nếu worker đã đổi code_root) và baseline nếu có."""
+    dataset, source, target, label, with_baselines = job
+    restorer_class = importlib.import_module("src.pipeline").DocRestorer
+    image, gt = read_rgb(source), read_rgb(target)
+    methods = {}
+    if with_baselines:
+        methods["input"] = lambda: image
+        methods.update({name: (lambda f=f: f(image)) for name, f in BASELINES.items()})
+        water = WATER_FILLING / source.name
+        if dataset == "shadow_jung" and water.exists():
+            methods["Water-Filling (tác giả)"] = lambda: read_rgb(water)
+    for mode in ["classical", "scan", "auto"]:
+        methods[f"{mode} {label}"] = lambda mode=mode: restorer_class(mode, max_size=None, modules=FIXED).restore(image)["image"]
+    rows = []
+    for name, method in methods.items():
+        started = time.perf_counter()
+        output = method()
+        rows.append({"dataset": dataset, "image": source.name, "config": name, "seconds": time.perf_counter() - started,
+                     **scores(output, gt), "edge_f1": edge_f1(output, gt)})
+    return rows
+
+
+def run_compare(args):
+    """Chạy toàn bộ tập test có GT (gồm các mức nhẹ/vừa/nặng) cho một phiên bản mã."""
+    jobs = [(name, s, t, args.label, args.code_root is None) for name in COMPARE_SETS for s, t in paired_files(name)]
+    rows = pool_map(_compare_job, jobs, args.code_root)
+    write_csv(V2_TABLES / f"runs_{args.label}.csv", rows)
+
+
+def _load_runs():
+    rows = []
+    for path in sorted(V2_TABLES.glob("runs_*.csv")):
+        with path.open(encoding="utf-8") as stream:
+            rows += [{**r, **{m: float(r[m]) if r[m] != "" else float("nan") for m in ("psnr_star", "ssim", "edge_f1", "seconds")}}
+                     for r in csv.DictReader(stream)]
+    return rows
+
+
+def _mean(rows, dataset, config, metric):
+    values = [r[metric] for r in rows if r["dataset"] == dataset and r["config"] == config]
+    return float(np.mean(values)) if values else None
+
+
+def run_compare_tables(_):
+    rows = _load_runs()
+    configs = list(dict.fromkeys(r["config"] for r in rows))
+    summary = summarize(rows, ["dataset", "config"], ["psnr_star", "ssim", "edge_f1", "seconds"])
+    write_csv(V2_TABLES / "summary.csv", summary)
+    cell = lambda d, c: (f"{_mean(rows, d, c, 'ssim'):.3f} / {_mean(rows, d, c, 'psnr_star'):.2f}"
+                         if _mean(rows, d, c, "ssim") is not None else "–")
+    note_metric = ("Mỗi ô: SSIM / PSNR* (dB). PSNR* = PSNR sau bù sáng toàn cục; vẫn phạt chế độ scan/auto vì làm "
+                   "trắng giấy là ánh xạ tông phi tuyến so với GT giấy xám, nên SSIM là chỉ số chính.")
+
+    # 1. Bảng tổng thể + thứ hạng trung bình theo SSIM trên 10 tập gốc (Water-Filling chỉ có trên Jung nên không xếp hạng).
+    ranked = [c for c in configs if c != "Water-Filling (tác giả)"]
+    ranks = {c: [] for c in ranked}
+    wins = dict.fromkeys(ranked, 0)
+    for dataset in PAIRED_SETS:
+        values = {c: _mean(rows, dataset, c, "ssim") for c in ranked}
+        order = sorted(ranked, key=lambda c: -values[c])
+        for position, c in enumerate(order, 1):
+            ranks[c].append(position)
+        wins[order[0]] += 1
+    lines = ["# Bảng tổng thể: các chế độ (v1, v2) và phương pháp đối chứng trên 10 tập test", "", note_metric, "",
+             "| Tập | " + " | ".join(configs) + " |", "|" + "---|" * (len(configs) + 1)]
+    lines += [f"| {d} | " + " | ".join(cell(d, c) for c in configs) + " |" for d in PAIRED_SETS]
+    lines += ["", "## Xếp hạng theo SSIM trên 10 tập", "", "| Phương pháp | Hạng TB ↓ | Số tập đứng đầu | Hạng tệ nhất |",
+              "|---|---:|---:|---:|"]
+    lines += [f"| {c} | {np.mean(ranks[c]):.2f} | {wins[c]} | {max(ranks[c])} |"
+              for c in sorted(ranked, key=lambda c: np.mean(ranks[c]))]
+    (V2_TABLES / "overall.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # 2. Theo mức độ suy giảm.
+    severity_configs = [c for c in configs if c in ("input", "NLM (OpenCV h=10)", "Pipeline đơn giản (NLM + unsharp)")
+                        or c.startswith(("classical", "auto"))]
+    lines = ["# Kết quả theo mức độ suy giảm (nhẹ / vừa / nặng)", "", note_metric, "", "Mức: " + "; ".join(
+        f"{name}: " + ", ".join(f"{level} {SEVERITY[name][level][0]}" for level in SEVERITY[name]) for name in SEVERITY)
+        + " (vừa = tập gốc).", "", "| Loại | Mức | " + " | ".join(severity_configs) + " |",
+        "|" + "---|" * (len(severity_configs) + 2)]
+    for name, levels in SEVERITY_LEVELS.items():
+        for level, dataset in zip(["nhẹ", "vừa", "nặng"], levels):
+            lines.append(f"| {name} | {level} | " + " | ".join(cell(dataset, c) for c in severity_configs) + " |")
+    (V2_TABLES / "severity.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # 3. Trước / sau cải tiến.
+    lines = ["# Trước (v1, tag v1-truoc-cai-tien) và sau cải tiến (v2), cùng ảnh, cùng chỉ số", "",
+             "Δ = v2 − v1. Tập *_light/_heavy là tập mới theo mức độ.", "",
+             "| Tập | Chế độ | SSIM v1 | SSIM v2 | ΔSSIM | PSNR* v1 | PSNR* v2 | ΔPSNR* | giây v1 | giây v2 |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for dataset in COMPARE_SETS:
+        for mode in ["classical", "scan", "auto"]:
+            v1 = {m: _mean(rows, dataset, f"{mode} v1", m) for m in ("ssim", "psnr_star", "seconds")}
+            v2 = {m: _mean(rows, dataset, f"{mode} v2", m) for m in ("ssim", "psnr_star", "seconds")}
+            if v1["ssim"] is None or v2["ssim"] is None:
+                continue
+            lines.append(f"| {dataset} | {mode} | {v1['ssim']:.3f} | {v2['ssim']:.3f} | {v2['ssim'] - v1['ssim']:+.3f} | "
+                         f"{v1['psnr_star']:.2f} | {v2['psnr_star']:.2f} | {v2['psnr_star'] - v1['psnr_star']:+.2f} | "
+                         f"{v1['seconds']:.2f} | {v2['seconds']:.2f} |")
+    (V2_TABLES / "before_after.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # 4. Tỉ lệ ảnh cải thiện / không đổi / suy giảm so với ảnh vào (ΔSSIM, ngưỡng ±0,01).
+    inputs = {(r["dataset"], r["image"]): r["ssim"] for r in rows if r["config"] == "input"}
+    outcome = []
+    for dataset in COMPARE_SETS:
+        for config in configs:
+            deltas = [r["ssim"] - inputs[(dataset, r["image"])] for r in rows
+                      if r["dataset"] == dataset and r["config"] == config and config != "input"]
+            if deltas:
+                deltas = np.array(deltas)
+                outcome.append({"dataset": dataset, "config": config, "count": len(deltas),
+                                "improved_%": 100 * np.mean(deltas > .01), "unchanged_%": 100 * np.mean(np.abs(deltas) <= .01),
+                                "degraded_%": 100 * np.mean(deltas < -.01), "median_Δssim": float(np.median(deltas))})
+    write_csv(V2_TABLES / "outcome.csv", outcome)
+    lines = ["# Tỉ lệ ảnh được cải thiện / không đổi / bị suy giảm sau xử lý", "",
+             "So với ảnh vào theo SSIM từng ảnh: cải thiện nếu ΔSSIM > 0,01, suy giảm nếu ΔSSIM < −0,01.", "",
+             "## Gộp mọi tập test có GT (" + str(len(inputs)) + " ảnh)", "",
+             "| Phương pháp | Cải thiện % | Không đổi % | Suy giảm % | ΔSSIM trung vị |", "|---|---:|---:|---:|---:|"]
+    for config in configs:
+        deltas = np.array([r["ssim"] - inputs[(r["dataset"], r["image"])] for r in rows
+                           if r["config"] == config and config != "input" and r["dataset"] in COMPARE_SETS])
+        if deltas.size == len(inputs):
+            lines.append(f"| {config} | {100 * np.mean(deltas > .01):.1f} | {100 * np.mean(np.abs(deltas) <= .01):.1f} | "
+                         f"{100 * np.mean(deltas < -.01):.1f} | {np.median(deltas):+.3f} |")
+    lines += ["", "## Theo từng tập", "", "| Tập | Phương pháp | Cải thiện % | Không đổi % | Suy giảm % | ΔSSIM trung vị |",
+              "|---|---|---:|---:|---:|---:|"]
+    lines += [f"| {o['dataset']} | {o['config']} | {o['improved_%']:.1f} | {o['unchanged_%']:.1f} | {o['degraded_%']:.1f} | "
+              f"{o['median_Δssim']:+.3f} |" for o in outcome]
+    (V2_TABLES / "outcome.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for name in ["overall", "severity", "before_after", "outcome"]:
+        print(V2_TABLES / f"{name}.md")
+    _diagnosis_compare()
+    _docunet_compare()
+
+
+def _diagnosis_compare():
+    """Độ chính xác chẩn đoán v1 và v2 theo từng tập (từ diagnosis_v1.csv và ch5/diagnosis.csv)."""
+    sources = {"v1": V2_TABLES / "diagnosis_v1.csv", "v2": TABLES / "diagnosis.csv"}
+    if not all(path.exists() for path in sources.values()):
+        return
+    expected = {"none": "none", "gaussian": "bilateral", "salt_pepper": "median"}
+    data = {label: list(csv.DictReader(path.open(encoding="utf-8"))) for label, path in sources.items()}
+    lines = ["# Bộ chẩn đoán Auto trước (v1) và sau cải tiến (v2) trên data/test", "",
+             "Khử nhiễu đúng: đúng bộ lọc (hoặc đúng là không lọc). Phát hiện mờ đúng: có/không mờ khớp nhãn. "
+             "Đúng loại mờ: chỉ tính trên ảnh có mờ.", "",
+             "| Tập | Số ảnh | Khử nhiễu đúng v1 | v2 | Phát hiện mờ đúng v1 | v2 | Đúng loại mờ v1 | v2 |",
+             "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    datasets = list(dict.fromkeys(r["dataset"] for r in data["v2"]))
+    for dataset in [*datasets, "TẤT CẢ"]:
+        cells = []
+        for label in ("v1", "v2"):
+            items = [r for r in data[label] if dataset in (r["dataset"], "TẤT CẢ")]
+            noise = np.mean([r["decided_denoise"] == expected[r["truth_noise"]] for r in items])
+            detect = np.mean([(r["decided_blur"] != "none") == (r["truth_blur"] != "none") for r in items])
+            blurred = [r["decided_blur"] == r["truth_blur"] for r in items if r["truth_blur"] != "none"]
+            cells.append((len(items), noise, detect, np.mean(blurred) if blurred else None))
+        fmt = lambda v: "–" if v is None else f"{100 * v:.1f} %"
+        lines.append(f"| {dataset} | {cells[1][0]} | {fmt(cells[0][1])} | {fmt(cells[1][1])} | {fmt(cells[0][2])} | "
+                     f"{fmt(cells[1][2])} | {fmt(cells[0][3])} | {fmt(cells[1][3])} |")
+    (V2_TABLES / "diagnosis_compare.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(V2_TABLES / "diagnosis_compare.md")
+
+
+def _docunet_compare():
+    """MS-SSIM / LD trên DocUNet: v1, v2, UVDoc; tách tài liệu 1–32 (dùng chọn thiết kế) và 33–65 (giữ lại)."""
+    files = {"Ảnh gốc": Path("report/tables/docunet/input.csv"),
+             "scan_geometry v1": V2_TABLES / "docunet/scan_geometry_v1.csv",
+             "scan_geometry v2": V2_TABLES / "docunet/scan_geometry_v2.csv",
+             "scan_full v1": V2_TABLES / "docunet/scan_full_v1.csv", "scan_full v2": V2_TABLES / "docunet/scan_full_v2.csv",
+             "auto v1": V2_TABLES / "docunet/auto_v1.csv", "auto v2": V2_TABLES / "docunet/auto_v2.csv",
+             "UVDoc (chỉ UVDoc)": Path("report/tables/docunet/uvdoc.csv")}
+    files = {k: v for k, v in files.items() if v.exists()}
+    if len(files) < 3:
+        return
+    data = {k: {r["image"]: r for r in csv.DictReader(v.open())} for k, v in files.items()}
+    common = sorted(set.intersection(*[set(d) for d in data.values()]), key=lambda n: tuple(map(int, n.split("_"))))
+    halves = {"1–32 (chọn thiết kế)": lambda n: int(n.split("_")[0]) <= 32,
+              "33–65 (giữ lại, không dùng khi chọn)": lambda n: int(n.split("_")[0]) > 32, "tất cả": lambda n: True}
+    lines = ["# DocUNet trước/sau cải tiến hình học (MS-SSIM ↑ / LD ↓)", "",
+             f"{len(common)} ảnh chung. Thiết kế v2 (UVDoc trên khung bao giấy, dự phòng UVDoc cả ảnh) được chọn chỉ "
+             "trên tài liệu 1–32; nửa 33–65 là kiểm chứng. Chênh LD < 0,3 không có ý nghĩa (xem docunet.md).", "",
+             "| Cấu hình | " + " | ".join(halves) + " |", "|---|" + "---:|" * len(halves)]
+    for name, rows in data.items():
+        cells = []
+        for keep in halves.values():
+            chosen = [rows[n] for n in common if keep(n)]
+            cells.append(f"{np.mean([float(r['ms_ssim']) for r in chosen]):.3f} / {np.mean([float(r['ld']) for r in chosen]):.2f}")
+        lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    (V2_TABLES / "docunet_compare.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(V2_TABLES / "docunet_compare.md")
+
+
 COMMANDS = {"shadow-features": run_shadow_features, "modes": run_modes, "ablation": run_ablation, "filters": run_filters, "deblur": run_deblur,
             "diagnosis": run_diagnosis, "sensitivity": run_sensitivity, "docunet-run": run_docunet, "ocr": run_ocr,
-            "curvature": run_curvature}
+            "curvature": run_curvature, "compare-run": run_compare, "compare-tables": run_compare_tables}
 
 
 def main():
@@ -549,6 +779,9 @@ def main():
     parser.add_argument("--limit", type=int, help="docunet-run: chỉ chạy N ảnh đầu (thử nhanh)")
     parser.add_argument("--min-words", type=int, default=150, help="ocr: ngưỡng từ của tập con nhiều chữ")
     parser.add_argument("--tune-images", type=int, default=60, help="sensitivity: số ảnh OSR dùng")
+    parser.add_argument("--label", default="v2", help="compare-run: nhãn phiên bản (v1/v2)")
+    parser.add_argument("--code-root", help="compare-run: thư mục mã phiên bản cũ, vd. outputs/v1_code (worktree tag "
+                                            "v1-truoc-cai-tien); bỏ trống = mã hiện tại + baseline")
     args = parser.parse_args()
     TABLES.mkdir(parents=True, exist_ok=True)
     for name in (COMMANDS if args.command == "all" else [args.command]):

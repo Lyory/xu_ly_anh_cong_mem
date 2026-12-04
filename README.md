@@ -164,18 +164,19 @@ chẩn đoán ([src/diagnose.py](src/diagnose.py), đo trên ảnh thu về cạ
 
 | Chẩn đoán | Cách đo | Quyết định |
 |---|---|---|
-| Có tờ giấy rõ trên nền? | Tách giấy bằng GrabCut như chế độ quét | Có: nắn theo mép giấy (kèm UVDoc khi có lợi). Không: tìm tứ giác Canny (chỉ nhận khi bên ngoài tối hơn bên trong, để không cắt nhầm vào khung hình in trên trang) + homography, rồi chỉnh nghiêng Hough |
-| Nhiễu muối tiêu | % điểm cực trị (≤ 8 hoặc ≥ 247) lệch trung vị 3×3 quá 60 mức | > 1,1 % → **lọc trung vị** |
-| Nhiễu hạt | Ước lượng σ nhiễu Immerkær (1996), bỏ vùng biên Canny | > 6,7 → **lọc song phương** |
-| Mờ do rung tay | **Cepstrum** = IFFT(log \|FFT\|²): vệt rung dài L theo hướng θ tạo một *chấm* âm ở khoảng cách L theo hướng θ | Độ sâu chấm > 3,6 → **giải chập Wiener với PSF vệt thẳng** dài L, hướng θ (K = 0,01) |
-| Mờ do lệch tiêu cự | Độ sắc biên = \|Laplacian\| / \|gradient\| trên 1 % biên mạnh nhất, cộng *vòng* âm trong cepstrum ở bán kính ≈ 2r − 1 | Độ sắc < 0,042 và vòng ≥ 5 px → **Wiener với PSF hình đĩa** bán kính r (K = 0,01) |
-| Nhòe khác | Độ sắc biên < 0,042 nhưng không có vòng rõ | **Wiener với PSF Gaussian** σ = 1,5 (K = 0,02) |
-| Ảnh nét | — | Unsharp nhẹ (a = 0,28) |
+| Có tờ giấy rõ trên nền? | Tách giấy bằng GrabCut như chế độ quét | Có: nắn theo mép giấy (kèm UVDoc khi có lợi). Không: thử UVDoc trên cả ảnh (nhận khi dòng chữ thẳng hơn), rồi mới tìm tứ giác Canny (chỉ nhận khi bên ngoài tối hơn bên trong, để không cắt nhầm vào khung hình in trên trang) + homography, rồi chỉnh nghiêng Hough |
+| Nhiễu muối tiêu | % điểm cực trị (≤ 8 hoặc ≥ 247) lệch trung vị 3×3 quá 60 mức | > 0,6 % → **lọc trung vị** |
+| Nhiễu hạt | Ước lượng σ̂ nhiễu Immerkær (1996), bỏ vùng biên Canny | > 3,3 → **lọc song phương** d = 9, σ_color = 2,5 · 1,45 σ̂ (1,45: hiệu chỉnh σ̂ thấp hơn σ thật) |
+| Mờ do rung tay | **Cepstrum** = IFFT(log \|FFT\|²): vệt rung dài L theo hướng θ tạo một *chấm* âm ở khoảng cách L theo hướng θ | Độ sâu chấm > 3,0 (ảnh có nhiễu: > 2,9) → **giải chập Wiener với PSF vệt thẳng** dài L, hướng θ (K = 0,01; có nhiễu: 0,1) |
+| Mờ do lệch tiêu cự | Độ sắc biên = \|Laplacian\| / \|gradient\| trên 1 % biên mạnh nhất (ảnh có nhiễu: đo sau khi khử nhiễu NLM), cộng *vòng* âm trong cepstrum ở bán kính ≈ 2r − 1 | Độ sắc < 0,058 (có nhiễu: < 0,056), vòng ≥ 5 px và đủ sâu (> 3,35) → **Wiener với PSF hình đĩa** bán kính r (K = 0,01; có nhiễu: 0,1) |
+| Nhòe khác | Độ sắc biên dưới ngưỡng nhưng không có vòng rõ | Độ sắc < 0,028 hoặc có nhiễu → **Wiener với PSF Gaussian** σ = 1,5 (K = 0,02; có nhiễu: 0,1); nhòe nhẹ hơn: không giải chập |
+| Ảnh nét | — | Không làm nét (v1 dùng unsharp nhẹ a = 0,28; dò trên tune thấy bỏ đi tốt hơn) |
 
 Khử nhiễu và giải chập chạy *trước* bước làm trắng giấy: nhiễu không bị khuếch đại, và mờ được khử trên ảnh
 chụp gốc nơi nó xảy ra. Bước làm trắng giấy không cho nền tối hơn 40 % màu giấy, để hình in tối không bị tẩy
 trắng (đánh đổi: khử bóng trên OSR giảm 0,24 dB). Ngưỡng được dò trên tập tune
-(ảnh OSR thêm nhiễu/mờ, `scripts/tune_auto.py`), kết quả kiểm tra ở [mục 3.4](#34-chế-độ-tự-động--độ-chính-xác-chẩn-đoán).
+(ảnh OSR thêm nhiễu/mờ ở ba mức và suy giảm kết hợp, `scripts/tune_auto.py`; vòng cải tiến v2 xem
+[report/tables/v2/cai_tien_v2.md](report/tables/v2/cai_tien_v2.md)), kết quả kiểm tra ở [mục 3.4](#34-chế-độ-tự-động--độ-chính-xác-chẩn-đoán).
 
 | Bước | **Quét tài liệu màu** (`--mode scan`, mặc định của `scan.py` và demo) | **Cổ điển** (`--mode classical`) |
 |---|---|---|
@@ -356,6 +357,6 @@ Làm nét theo loại mờ (PSNR / SSIM trên tập test). "Unsharp" là cách l
 | Mờ mất nét (đĩa r = 3) | 25,12 / 0,765 | 25,71 / 0,795 | **27,90 / 0,859** | 56 đĩa, 29 bỏ sót |
 | Mờ Gaussian (σ = 1,5) | 26,11 / 0,814 | **27,32** / 0,862 | 26,82 / **0,868** | 65 đúng, 21 bỏ sót |
 
-Ảnh mờ bị bỏ sót vẫn được làm nét nhẹ nên không hỏng thêm. Hạn chế còn lại: giải chập Wiener tạo viền mờ
+(Bảng trên là số của v1; số v2 ở [report/tables/v2/](report/tables/v2/).) Hạn chế còn lại: giải chập Wiener tạo viền mờ
 ("ringing") cạnh đường kẻ đậm; nội dung tuần hoàn rất đều (chữ lặp y hệt) có thể bị nhầm thành vệt rung.
 Ngưỡng và độ chính xác ghi trong [report/tables/auto_thresholds.csv](report/tables/auto_thresholds.csv).

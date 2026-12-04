@@ -29,16 +29,39 @@ def select_modules(scores, blur_threshold=110., shadow_threshold=.12, curvature_
 
 
 # Ngưỡng của chế độ auto, dò trên tập tune (scripts/tune_auto.py), không dò trên data/test.
-AUTO_THRESHOLDS = {"noise_sigma": 6.7, "impulse_percent": 1.1, "edge_sharpness": .042, "motion_spot": 3.6}
-# motion_spot: điểm giữa dò được là 3,3, nâng lên 3,6 vì ảnh có bóng thật của OSR (cũng thuộc tập tune) có điểm
-# tối đa 3,51. Nội dung tuần hoàn rất đều (chữ lặp y hệt) vẫn có thể bị nhầm thành vệt rung.
+# *_noisy: ngưỡng dùng khi đã phát hiện nhiễu Gaussian. Nhiễu làm độ sắc biên tăng (ảnh mờ bị coi là nét) và
+# làm nông chấm cepstrum của mờ chuyển động, nên ảnh nhiễu được chẩn đoán mờ với ngưỡng riêng (xem auto_plan).
+# Bản v1 (dò trên từng loại suy giảm ở một mức): {"noise_sigma": 6.7, "impulse_percent": 1.1, "edge_sharpness": .042,
+# "motion_spot": 3.6}; bỏ sót nhiễu σ = 5–10 và mờ nhẹ. v2 dò trên đủ ba mức + tập kết hợp của tune.
+# motion_spot: dò được 2,89; chọn 3,0 vì từ 2,9 đến 3,4 vẫn báo nhầm 2/237 ảnh bóng thật OSR (tối đa 3,51), còn 3,6
+# thì không nhầm ảnh nào nhưng bỏ sót 1/4 số ảnh mờ chuyển động 5 px.
+AUTO_THRESHOLDS = {"noise_sigma": 3.3, "impulse_percent": .6, "edge_sharpness": .058, "motion_spot": 3.0,
+                   "edge_sharpness_noisy": .056, "motion_spot_noisy": 2.9, "ring_depth": 3.35}
+# Immerkær ước lượng thấp hơn σ thật (bỏ vùng biên, bão hòa 255): trên tập tune σ thật / σ ước lượng ≈ 1,39–1,52.
+NOISE_CALIBRATION = 1.45
+# Lọc song phương thích nghi: σ_color = 2,5·σ̂ (σ̂ đã hiệu chỉnh), đường kính 9. Dò trên tập tune ở σ = 5/10/15/30.
+BILATERAL_COLOR_PER_SIGMA = 2.5
+BILATERAL_DIAMETER = 9
+# NLM chỉ dùng để *phân tích* độ mờ của ảnh nhiễu (không dùng cho ảnh ra): h = 1,2·σ̂ để nhiễu dư không làm tăng độ sắc biên.
+ANALYSIS_NLM_PER_SIGMA = 1.2
 # Đáy cepstrum ≥ 5 px là vòng âm của PSF hình đĩa (mờ mất nét, bán kính ≈ (đáy + 1) / 2); nhỏ hơn thì
 # không tách được với mờ Gaussian. Wiener: K và σ dò trên ảnh tune bị mờ.
 DEFOCUS_MIN_CEPSTRUM = 5
 WIENER_GAUSSIAN = {"sigma": 1.5, "balance": .02}
+# Ảnh không nhiễu bị coi là mờ Gaussian chỉ được giải chập khi độ sắc biên < 0,028: với mờ nhẹ (σ ≈ 1), Wiener PSF
+# σ = 1,5 gây ringing nhiều hơn lợi. Dò theo SSIM trung bình trên tune (mờ Gaussian/mất nét ba mức, sạch, JPEG):
+# luôn giải chập 0,804; ngưỡng 0,028 → 0,826; 0,025 → 0,826 nhưng bỏ giải chập cả một phần ảnh mờ vừa.
+GAUSSIAN_DECONV_SHARPNESS = .028
 WIENER_DISK_BALANCE = .01
 # K = 0,005 tốt nhất trên ảnh tune không nhiễu; chọn 0,01 để bớt khuếch đại nhiễu của ảnh chụp thật.
 WIENER_MOTION_BALANCE = .01
+# Ảnh đã khử nhiễu vẫn còn nhiễu dư, nên Wiener dùng K lớn hơn. Dò trên tập combined của tune (SSIM):
+# K = 0,02 → 0,542; 0,05 → 0,689; 0,1 → 0,732.
+WIENER_NOISY_BALANCE = .1
+# Làm nét nhẹ khi không phát hiện mờ (None = không làm nét).
+# v1 luôn unsharp (amount 0,28, σ 1,1) khi không thấy mờ; dò trên tune: bỏ đi tốt hơn ở mọi tập
+# (ảnh sạch +0,85 dB, JPEG +0,9 dB, bóng +0,7 dB PSNR*), nên v2 không làm nét khi không phát hiện mờ.
+LIGHT_SHARPEN = None
 _IMMERKAER = np.float32([[1, -2, 1], [-2, 4, -2], [1, -2, 1]])
 
 
@@ -83,9 +106,11 @@ def cepstrum_analysis(gray, tile=256):
     - Mờ chuyển động dài L theo hướng θ tạo một *chấm* âm ở khoảng cách L theo hướng đó:
       `spot` = độ sâu của đáy so với vòng tròn cùng bán kính (tính theo độ lệch chuẩn), kèm độ dài và góc.
     - Mờ mất nét bán kính r tạo một *vòng* âm: đáy của profile trung bình theo vòng nằm ở khoảng 2r − 1.
+      `ring_depth` = −đáy / trung bình |profile|: vòng thật của PSF đĩa sâu (≥ 3,4 trên tune), còn mờ Gaussian
+      nhẹ hay ảnh nét chỉ có đáy ngẫu nhiên nông (≤ 2,9), vị trí đáy khi đó không mang thông tin.
     Ảnh nhỏ hơn một ô trả các giá trị 0.
     """
-    empty = {"spot": 0., "motion_length": 0., "motion_angle": 0., "ring_minimum": 0}
+    empty = {"spot": 0., "motion_length": 0., "motion_angle": 0., "ring_minimum": 0, "ring_depth": 0.}
     g = gray.astype(np.float32) - gray.mean()
     h, w = g.shape
     if min(h, w) < tile:
@@ -104,8 +129,9 @@ def cepstrum_analysis(gray, tile=256):
     profile = np.bincount(bins, cepstrum.ravel()) / np.bincount(bins)
     # Góc theo quy ước của motion_psf (trục y ảnh hướng xuống), kiểm chứng sai số ~1° trên ảnh tune.
     angle = (180 - np.degrees(np.arctan2(-dy[y, x], dx[y, x]))) % 180
+    minimum = int(np.argmin(profile[3:30])) + 3
     return {"spot": float(spot), "motion_length": float(radius[y, x]), "motion_angle": float(angle),
-            "ring_minimum": int(np.argmin(profile[3:30])) + 3}
+            "ring_minimum": minimum, "ring_depth": float(-profile[minimum] / (np.abs(profile[3:30]).mean() + 1e-9))}
 
 
 def cepstrum_minimum(gray, tile=256):
@@ -113,32 +139,57 @@ def cepstrum_minimum(gray, tile=256):
     return cepstrum_analysis(gray, tile)["ring_minimum"]
 
 
+def bilateral_params(sigma):
+    """Tham số lọc song phương theo σ nhiễu ước lượng (Immerkær, chưa hiệu chỉnh)."""
+    return {"diameter": BILATERAL_DIAMETER, "sigma_color": max(5., BILATERAL_COLOR_PER_SIGMA * NOISE_CALIBRATION * sigma),
+            "sigma_space": BILATERAL_DIAMETER / 2 + .5}
+
+
+def denoised_for_analysis(gray, sigma):
+    """Ảnh xám đã khử nhiễu bằng NLM, chỉ để đo độ sắc biên của ảnh nhiễu."""
+    h = max(3., ANALYSIS_NLM_PER_SIGMA * NOISE_CALIBRATION * sigma)
+    return cv2.fastNlMeansDenoising(gray, None, h=h, templateWindowSize=7, searchWindowSize=21)
+
+
 def auto_plan(img, thresholds=AUTO_THRESHOLDS):
-    """Chọn khử nhiễu và mức làm nét cho chế độ auto; trả quyết định kèm điểm số để ghi metadata."""
+    """Chọn khử nhiễu và mức làm nét cho chế độ auto; trả quyết định kèm điểm số để ghi metadata.
+
+    Mờ được chẩn đoán trên ảnh *đã khử nhiễu* (trung vị cho nhiễu xung, NLM cho nhiễu Gaussian), với ngưỡng
+    riêng khi có nhiễu Gaussian; Wiener khi đó dùng K lớn hơn. Không làm nét khi không thấy mờ (sharpen = None).
+    """
     gray, scale = _analysis_gray(img, return_scale=True)
-    scores = {"noise_sigma": noise_sigma(gray), "impulse_percent": impulse_percent(gray),
-              "edge_sharpness": edge_sharpness(gray)}
+    scores = {"noise_sigma": noise_sigma(gray), "impulse_percent": impulse_percent(gray)}
+    denoise_params, analysis = {}, gray
     if scores["impulse_percent"] > thresholds["impulse_percent"]:
-        denoise_method = "median"
+        denoise_method, analysis = "median", cv2.medianBlur(gray, 3)
     elif scores["noise_sigma"] > thresholds["noise_sigma"]:
-        denoise_method = "bilateral"
+        denoise_method, denoise_params = "bilateral", bilateral_params(scores["noise_sigma"])
+        analysis = denoised_for_analysis(gray, scores["noise_sigma"])
     else:
         denoise_method = None
-    light = {"method": "unsharp", "amount": .28, "sigma": 1.1}
+    noisy = denoise_method == "bilateral"
+    scores["edge_sharpness"] = edge_sharpness(analysis)
     cepstrum = cepstrum_analysis(gray)
-    scores.update({"motion_spot": cepstrum["spot"], "cepstrum_minimum": cepstrum["ring_minimum"]})
+    scores.update({"motion_spot": cepstrum["spot"], "cepstrum_minimum": cepstrum["ring_minimum"],
+                   "ring_depth": cepstrum["ring_depth"]})
+    spot_threshold = thresholds["motion_spot_noisy" if noisy else "motion_spot"]
+    sharp_threshold = thresholds["edge_sharpness_noisy" if noisy else "edge_sharpness"]
     # Tham số PSF đo trên ảnh phân tích (≤ 1000 px), đổi về độ phân giải ảnh đang xử lý.
-    if cepstrum["spot"] > thresholds["motion_spot"]:
+    if cepstrum["spot"] > spot_threshold:
         blur, sharpen = "motion", {"method": "wiener", "psf": "motion", "length": cepstrum["motion_length"] / scale,
-                                   "angle": cepstrum["motion_angle"], "balance": WIENER_MOTION_BALANCE}
-    elif scores["edge_sharpness"] < thresholds["edge_sharpness"]:
-        if cepstrum["ring_minimum"] >= DEFOCUS_MIN_CEPSTRUM:
+                                   "angle": cepstrum["motion_angle"],
+                                   "balance": WIENER_NOISY_BALANCE if noisy else WIENER_MOTION_BALANCE}
+    elif scores["edge_sharpness"] < sharp_threshold:
+        if cepstrum["ring_minimum"] >= DEFOCUS_MIN_CEPSTRUM and cepstrum["ring_depth"] > thresholds["ring_depth"]:
             blur, sharpen = "defocus", {"method": "wiener", "psf": "disk",
                                         "radius": (cepstrum["ring_minimum"] + 1) / 2 / scale,
-                                        "balance": WIENER_DISK_BALANCE}
-        else:
+                                        "balance": WIENER_NOISY_BALANCE if noisy else WIENER_DISK_BALANCE}
+        elif noisy or scores["edge_sharpness"] < GAUSSIAN_DECONV_SHARPNESS:
             blur, sharpen = "gaussian", {"method": "wiener", "psf": "gaussian", "sigma": WIENER_GAUSSIAN["sigma"] / scale,
-                                         "balance": WIENER_GAUSSIAN["balance"]}
+                                         "balance": WIENER_NOISY_BALANCE if noisy else WIENER_GAUSSIAN["balance"]}
+        else:
+            blur, sharpen = "gaussian", None
     else:
-        blur, sharpen = None, light
-    return {"scores": scores, "denoise": denoise_method, "blur": blur, "blurry": blur is not None, "sharpen": sharpen}
+        blur, sharpen = None, LIGHT_SHARPEN
+    return {"scores": scores, "denoise": denoise_method, "denoise_params": denoise_params, "blur": blur,
+            "blurry": blur is not None, "sharpen": sharpen}
