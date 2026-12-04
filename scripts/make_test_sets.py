@@ -50,6 +50,19 @@ SETS = {
     "defocus_blur": ({"radius": 3}, lambda im, rng: to_uint8(convolve2d(im, disk(3)))),
     "shadow_synthetic": ({"function": "src.data.degradations.add_shadow"}, lambda im, rng: add_shadow(im, rng)),
 }
+# Suy giảm kết hợp trên cùng ảnh, theo thứ tự vật lý: bóng trên giấy → mờ quang học → nhiễu cảm biến.
+# Không nằm trong SETS để scripts/tune_auto.py (dò ngưỡng theo từng loại riêng) không đổi.
+COMBINED_PARAMS = {"shadow": "add_shadow", "blur": "motion 9 px | defocus r=3 | gaussian sigma=1.5 (chọn ngẫu nhiên)",
+                   "noise_sigma": 10}
+BLURS = {"motion_blur": SETS["motion_blur"][1], "defocus_blur": SETS["defocus_blur"][1],
+         "gaussian_blur": SETS["gaussian_blur"][1]}
+
+
+def combined(img, rng):
+    """Bóng + một loại mờ ngẫu nhiên + nhiễu Gaussian σ = 10; trả ảnh và tên loại mờ đã dùng."""
+    kind = str(rng.choice(list(BLURS)))
+    image = BLURS[kind](add_shadow(img, rng).astype(np.float32), rng)
+    return to_uint8(image + rng.normal(0, 10, image.shape)), kind
 
 
 def main():
@@ -62,12 +75,14 @@ def main():
     if not files or any(p.suffix != ".png" for p in files):
         # input ghi PNG cùng tên với GT; GT dạng JPG sẽ lệch tên và thêm nén.
         parser.error(f"{clean} must contain PNG images only")
-    for name, (params, degrade) in [*SETS.items(), ("warp", ({"strength": .07}, None))]:
+    for name, (params, degrade) in [*SETS.items(), ("warp", ({"strength": .07}, None)),
+                                    ("combined", (COMBINED_PARAMS, None))]:
         folder = args.root / name
         if folder.exists():
             print(f"skip {name}: already exists")
             continue
         rng = np.random.default_rng(args.seed)
+        blur_kinds = {}
         for path in files:
             relative = path.relative_to(clean)
             image = read_rgb(path)
@@ -75,12 +90,15 @@ def main():
                 image, bmap = add_warp(image, rng, strength=params["strength"])
                 (folder / "bmap" / relative).parent.mkdir(parents=True, exist_ok=True)
                 np.save(folder / "bmap" / relative.with_suffix(".npy"), bmap, allow_pickle=False)
+            elif name == "combined":
+                image, blur_kinds[str(relative)] = combined(image, rng)
             else:
                 image = degrade(image, rng)
             write_rgb(folder / "input" / relative, image)
         (folder / "target").symlink_to(Path("..") / "clean")
         (folder / "manifest.json").write_text(json.dumps(
-            {"source": str(clean), "seed": args.seed, "params": params, "count": len(files)}, indent=2))
+            {"source": str(clean), "seed": args.seed, "params": params, "count": len(files),
+             **({"blur_kind": blur_kinds} if blur_kinds else {})}, indent=2, ensure_ascii=False))
         print(f"{name}: {len(files)} images")
 
 
