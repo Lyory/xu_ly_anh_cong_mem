@@ -416,7 +416,7 @@ def run_docunet(args):
                    summary, ["mode", "count", "total_seconds", "median_seconds", *[f"t_{s}" for s in stages], "t_khác",
                              "paper_found_%", "uvdoc_accepted_%"],
                    "Ảnh vào cạnh dài ~1500–2000 px; classical giới hạn 1800 px, scan/auto 2600 px (như scan.py). "
-                   "t_perspective của scan/auto gồm tách giấy GrabCut + lưới mép + UVDoc (CPU). Lần gọi đầu nạp UVDoc.")
+                   "t_perspective của scan/auto gồm tách giấy GrabCut + lưới mép + UVDoc (CPU). Lần gọi đầu nạp UVDoc. t_khác = tiền xử lý + diagnose() (chạy ở mọi chế độ, gồm textline_curves) + auto_plan (chỉ auto). paper_found_%: tỉ lệ ảnh nắn theo đường bao giấy (classical chỉ dùng khi không thấy tứ giác Canny).")
     # Thời gian theo độ phân giải: ảnh DocUNet lớn nhất, mỗi mức 3 lần lấy trung vị (không phóng to ảnh).
     image = max((read_rgb(s) for s, _ in docunet_pairs()), key=lambda im: im.shape[0] * im.shape[1])
     scaling = []
